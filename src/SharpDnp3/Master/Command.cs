@@ -262,19 +262,36 @@ internal static class CommandCodec
                 j++;
             }
 
+            // A one-octet prefix (qualifier 0x17) cannot carry an index above
+            // 255: narrowing it would operate a point 256 (or a multiple) lower
+            // that may well exist. Any such index, or a run too long for a
+            // one-octet count, moves the whole header to qualifier 0x28.
+            var wide = j - i > byte.MaxValue;
+            for (var k = i; k < j && !wide; k++)
+            {
+                wide = cmds[k].Index > byte.MaxValue;
+            }
+
             var data = new List<byte>();
             for (var k = i; k < j; k++)
             {
                 data.Add((byte)cmds[k].Index);
+                if (wide)
+                {
+                    data.Add((byte)(cmds[k].Index >> 8));
+                }
+
                 data.AddRange(cmds[k].Data);
             }
 
+            var prefix = wide ? IndexPrefix.Index2 : IndexPrefix.Index1;
+            var spec = wide ? RangeSpec.Count16 : RangeSpec.Count8;
             var added = b.TryAddObject(new ObjectHeader
             {
                 Group = gv.Group,
                 Variation = gv.Variation,
-                Qualifier = Qualifier.Make(IndexPrefix.Index1, RangeSpec.Count8),
-                Range = new ObjectRange { Spec = RangeSpec.Count8, Count = (uint)(j - i) },
+                Qualifier = Qualifier.Make(prefix, spec),
+                Range = new ObjectRange { Spec = spec, Count = (uint)(j - i) },
                 Data = data.ToArray(),
             });
 
