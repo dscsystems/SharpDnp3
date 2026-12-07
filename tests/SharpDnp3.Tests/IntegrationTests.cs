@@ -157,8 +157,17 @@ internal sealed class RecordingCommandHandler : ICommandHandler
 
     public CommandStatus SelectAnalog(ushort index, AnalogOutputCommand v) => CommandStatus.Success;
 
-    public CommandStatus OperateAnalog(ushort index, AnalogOutputCommand v, OperateType op) =>
-        CommandStatus.Success;
+    public List<ushort> AnalogOperated { get; } = [];
+
+    public CommandStatus OperateAnalog(ushort index, AnalogOutputCommand v, OperateType op)
+    {
+        lock (_gate)
+        {
+            AnalogOperated.Add(index);
+        }
+
+        return CommandStatus.Success;
+    }
 
     public T Read<T>(Func<RecordingCommandHandler, T> read)
     {
@@ -481,6 +490,34 @@ public class IntegrationTests
             Command.AnalogOutputFloat32(1, 13.75f));
 
         Assert.True(result.OK(), result.ToString());
+    }
+
+    /// <summary>
+    /// A command index above 255 does not fit the one-octet prefix of
+    /// qualifier 0x17; narrowing it operated a point 256 lower (554 became 42).
+    /// </summary>
+    [Fact]
+    public async Task CommandsAboveIndex255ReachTheRightPoint()
+    {
+        await using var pair = new TestPair(configureOutstation: c =>
+        {
+            c.Database.BinaryOutputStatus = 600;
+            c.Database.AnalogOutputStatus = 600;
+        });
+        await pair.WaitConnectedAsync();
+
+        var analog = await pair.Master.DirectOperateAsync(Command.AnalogOutputFloat32(554, 2.2f));
+        Assert.True(analog.OK(), analog.ToString());
+        Assert.Equal([(ushort)554], pair.Commands.Read(c => c.AnalogOperated));
+
+        // A mixed run widens every prefix in the header, the narrow index too.
+        var crobs = await pair.Master.SelectAndOperateAsync(
+            [Command.LatchOn(3), Command.LatchOn(300)], CancellationToken.None);
+        Assert.True(crobs.OK(), crobs.ToString());
+        Assert.Equal([(ushort)3, (ushort)300], pair.Commands.Read(c => c.Selected));
+        Assert.Equal(
+            [(ushort)3, (ushort)300],
+            pair.Commands.Read(c => c.Operated.Select(o => o.Index).ToList()));
     }
 
     [Fact]
