@@ -700,6 +700,33 @@ public class IntegrationTests
         Assert.Equal(4242u, frozen.Value);
     }
 
+    /// <summary>
+    /// More than 255 commands of one type at narrow indexes need a two-octet
+    /// count even though every index fits one octet.
+    /// </summary>
+    [Fact]
+    public async Task MoreThan255NarrowCommandsShareOneHeader()
+    {
+        await using var pair = new TestPair(configureOutstation: c =>
+        {
+            c.Database.AnalogOutputStatus = 4;
+            c.MaxControlsPerRequest = 300;
+        });
+        await pair.WaitConnectedAsync();
+
+        var cmds = new Command[256];
+        for (var i = 0; i < cmds.Length; i++)
+        {
+            cmds[i] = Command.AnalogOutputInt16((ushort)(i % 4), (short)i);
+        }
+
+        var result = await pair.Master.DirectOperateAsync(cmds, CancellationToken.None);
+
+        Assert.True(result.OK(), result.ToString());
+        Assert.Equal(256, result.Statuses.Count);
+        Assert.Equal(256, pair.Commands.Read(c => c.AnalogOperated.Count));
+    }
+
     [Fact]
     public async Task DeadbandSuppressesSmallAnalogMoves()
     {
