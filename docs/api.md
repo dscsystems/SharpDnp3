@@ -11,7 +11,7 @@ to.
 using SharpDnp3;
 ```
 
-**Status: the API is not yet stable.** The package version is `0.1.0`. Names and
+**Status: the API is not yet stable.** The package version is `0.9.1`. Names and
 signatures may change before 1.0.
 
 ## Namespaces
@@ -665,13 +665,16 @@ The station that polls outstations, receives their events, and issues commands.
 ## MasterSession
 
 ```csharp
-public sealed partial class MasterSession
+public sealed partial class MasterSession : ISecurityReporter
 {
     public MasterSession(MasterConfig config, IMasterHandler? handler = null); // null handler becomes NopHandler
 
     public Task RunAsync(IChannel channel, CancellationToken cancellationToken = default);
 
     public bool Connected { get; }
+    public SecurityPeer? PeerInfo { get; }
+    public SecurityEventStats SecurityStats { get; }
+    public void ReportCyberEvent(SecurityEvent observation);
     public MasterStats Stats { get; }
     public Iin LastIin { get; }
 }
@@ -1018,7 +1021,7 @@ commands.
 ## OutstationSession
 
 ```csharp
-public sealed partial class OutstationSession
+public sealed partial class OutstationSession : ISecurityReporter
 {
     public OutstationSession(OutstationConfig config,
                              IOutstationApplication? application = null,
@@ -1031,6 +1034,9 @@ public sealed partial class OutstationSession
     public EventBuffer? Events { get; }
     public int MastersAttached { get; }
     public void Restart();
+    public SecurityPeer? PeerInfo { get; }
+    public SecurityEventStats SecurityStats { get; }
+    public void ReportCyberEvent(SecurityEvent observation);
     public OutstationStats Stats { get; }
 }
 ```

@@ -332,6 +332,7 @@ public sealed partial class MasterSession
         ArgumentNullException.ThrowIfNull(channel);
 
         await using var security = _cfg.Security is { } policy ? new SecurityRuntime(policy, "master") : null;
+        _reporting = security;
         _stack = new ProtocolStack(new StackConfig
         {
             LocalAddr = _cfg.LocalAddr,
@@ -386,6 +387,7 @@ public sealed partial class MasterSession
 
             _stack.Reset();
             _stack.Security = observation;
+            if (observation is not null) security!.Attach(observation);
             _stack.Security?.Emit(new(SecurityEventKind.ConnConnected));
             _lastReportedIin = Iin.None;
             _unsolicitedDisabled = Class.None;
@@ -410,6 +412,7 @@ public sealed partial class MasterSession
             }
             finally
             {
+                if (observation is not null) security!.Detach(observation);
                 SetConnected(false);
                 conn.Dispose();
                 FailInflight(new NoConnectionException());

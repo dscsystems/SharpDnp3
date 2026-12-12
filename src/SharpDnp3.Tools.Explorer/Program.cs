@@ -33,6 +33,8 @@ var baud = 9600;
 ushort local = 1;
 ushort remote = 10;
 var demo = false;
+var fileRoot = "/";
+var disableUnsolicited = false;
 var poll = TimeSpan.FromSeconds(5);
 var timeout = TimeSpan.FromSeconds(5);
 
@@ -60,6 +62,9 @@ for (var i = 0; i < args.Length; i++)
             case "-remote" when i + 1 < args.Length:
                 remote = ushort.Parse(args[++i], CultureInfo.InvariantCulture);
                 break;
+            case "-file-root" when i + 1 < args.Length: fileRoot = args[++i]; break;
+            case "-unsolicited=false": disableUnsolicited = true; break;
+            case "-unsolicited" or "-unsolicited=true": disableUnsolicited = false; break;
             case "-demo": demo = true; break;
             case "-poll" when i + 1 < args.Length: poll = Duration.Parse(args[++i]); break;
             case "-timeout" when i + 1 < args.Length: timeout = Duration.Parse(args[++i]); break;
@@ -72,7 +77,7 @@ for (var i = 0; i < args.Length; i++)
                 pulse = uint.Parse(args[++i], CultureInfo.InvariantCulture);
                 break;
             case "-stale" when i + 1 < args.Length: stale = Duration.Parse(args[++i]); break;
-            case "-h" or "--help": Usage(); return 0;
+            case "-h" or "-help" or "--help": Usage(); return 0;
             default:
                 Console.Error.WriteLine($"dnp3-explorer: unknown argument {args[i]}");
                 Usage();
@@ -96,6 +101,7 @@ if (host.Length == 0 && serial.Length == 0 && !demo)
 var start = new LinkParams
 {
     Demo = demo,
+    DisableUnsolicited = disableUnsolicited,
     Serial = serial,
     Baud = baud,
     Host = host,
@@ -134,6 +140,7 @@ await conn.Supervisor.StartAsync(start).ConfigureAwait(false);
 
 var model = new Model(conn)
 {
+    FileRoot = fileRoot,
     MouseEnabled = mouse,
 
     // The alternate screen is the default: the tool lays out a fixed frame and
@@ -262,6 +269,8 @@ static void Usage() => Console.Error.Write(
       -remote N        outstation link address           (default 10)
       -poll DUR        event class poll interval         (default 5s, 0 disables)
       -timeout DUR     response timeout                  (default 5s)
+      -file-root PATH     initial directory on the Files tab (default /)
+      -unsolicited=false  skip enabling unsolicited reports
       -demo            run a simulated outstation in-process
 
     Interface:

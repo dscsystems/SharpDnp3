@@ -36,6 +36,9 @@ public enum Screen
     /// <summary>What this tool has been doing.</summary>
     Log,
 
+    Files,
+    Security,
+
     /// <summary>The key and mouse reference.</summary>
     Help,
 }
@@ -45,10 +48,10 @@ public static class ScreenExtensions
 {
     /// <summary>Reports whether the screen draws a scrollable list.</summary>
     public static bool IsTable(this Screen s) =>
-        s is Screen.Points or Screen.Events or Screen.Log;
+        s is Screen.Files or Screen.Points or Screen.Events or Screen.Log or Screen.Security;
 
     /// <summary>Reports whether the screen has a newest row worth pinning to.</summary>
-    public static bool Follows(this Screen s) => s is Screen.Events or Screen.Log;
+    public static bool Follows(this Screen s) => s is Screen.Events or Screen.Log or Screen.Security;
 
     /// <summary>
     /// Reports whether the screen has more content than fits, which the help
@@ -156,7 +159,7 @@ public delegate Task<IMsg?> Cmd();
 public sealed partial class Model
 {
     /// <summary>The tabs, in order.</summary>
-    public static readonly string[] ScreenNames = ["Overview", "Points", "Events", "Log", "Help"];
+    public static readonly string[] ScreenNames = ["Overview", "Points", "Events", "Log", "Files", "Security", "Help"];
 
     /// <summary>
     /// Bounds the per-point trend. Two minutes of a one-second scan is enough
@@ -164,8 +167,8 @@ public sealed partial class Model
     /// </summary>
     public const int HistCap = 120;
 
-    private readonly int[] _cursor = new int[5];
-    private readonly int[] _offset = new int[5];
+    private readonly int[] _cursor = new int[ScreenNames.Length];
+    private readonly int[] _offset = new int[ScreenNames.Length];
     private readonly int[] _rate = new int[20];
     private int _rateIdx;
 
@@ -343,9 +346,17 @@ public sealed partial class Model
                 return null;
 
             case StatusMsg status:
+                var up = status.Connected && !Connected;
                 ApplyStatus(status);
+                if (up) return LoadDevice();
                 return null;
 
+            case SecurityMsg security:
+                AddSecurity(security);
+                return null;
+            case DeviceResult result:
+                if (result.Session == Conn.Session && AcceptsDevice(Conn.Current)) result.Apply(this);
+                return null;
             case LogMsg log:
                 AddLog(log.Level, log.Text);
                 return null;
@@ -415,6 +426,13 @@ public sealed partial class Model
 
         switch (key)
         {
+            case "a": return ReadAttributes();
+            case ":" or "p" or "l" or "ctrl+r" or "-" or "backspace" or "enter" or " " or "d" or "x"
+                or "w" or "W" or "D" when Screen == Screen.Files:
+                return FileKey(key);
+            case "esc" when Screen == Screen.Files && _preview != null:
+                ClosePreview();
+                return null;
             case "q" or "ctrl+c":
                 Quitting = true;
                 return null;
@@ -434,14 +452,11 @@ public sealed partial class Model
 
             // ---- navigation ----
             case "tab" or "right":
-                SetScreen((Screen)(((int)Screen + 1) % ScreenNames.Length));
-                return null;
+                return SetScreen((Screen)(((int)Screen + 1) % ScreenNames.Length));
             case "shift+tab" or "left":
-                SetScreen((Screen)(((int)Screen + ScreenNames.Length - 1) % ScreenNames.Length));
-                return null;
-            case "1" or "2" or "3" or "4" or "5":
-                SetScreen((Screen)(key[0] - '1'));
-                return null;
+                return SetScreen((Screen)(((int)Screen + ScreenNames.Length - 1) % ScreenNames.Length));
+            case "1" or "2" or "3" or "4" or "5" or "6" or "7":
+                return SetScreen((Screen)(key[0] - '1'));
             case "?":
                 SetScreen(Screen.Help);
                 return null;
@@ -550,12 +565,14 @@ public sealed partial class Model
         }
     }
 
-    private void SetScreen(Screen s)
+    private Cmd? SetScreen(Screen s)
     {
         if ((int)s >= 0 && (int)s < ScreenNames.Length)
         {
             Screen = s;
+            if (s == Screen.Files && _directory == null && Connected) return ListFiles(FileRoot);
         }
+        return null;
     }
 
     private int PageSize() =>
@@ -642,6 +659,9 @@ public sealed partial class Model
                 _offset[(int)Screen.Events] = 0;
                 break;
 
+            case Screen.Security:
+                ClearSecurity();
+                break;
             case Screen.Log:
                 Logs = [];
                 _cursor[(int)Screen.Log] = 0;
@@ -1132,6 +1152,8 @@ public sealed partial class Model
         Screen.Points => VisiblePoints().Count,
         Screen.Events => VisibleEvents().Count,
         Screen.Log => VisibleLogs().Count,
+        Screen.Security => VisibleSecurity().Count,
+        Screen.Files => _preview?.Count ?? VisibleFiles().Count,
         Screen.Help => HelpLines(BodyRect()).Count,
         _ => 0,
     };
@@ -1151,6 +1173,9 @@ public sealed partial class Model
     {
         /// <summary>Text every visible row must contain.</summary>
         Filter,
+        Directory,
+        Download,
+        Upload,
 
         /// <summary>A setpoint to write.</summary>
         Analog,
@@ -1170,6 +1195,7 @@ public sealed partial class Model
 
         /// <summary>What it is collecting.</summary>
         public PromptKind Kind { get; init; }
+        public string Remote { get; init; } = "";
 
         /// <summary>What it asks.</summary>
         public string Label { get; init; } = "";
@@ -1248,6 +1274,9 @@ public sealed partial class Model
                 Filter = p.Input;
                 return null;
 
+            case PromptKind.Directory: return ListFiles(p.Input);
+            case PromptKind.Download: return Download(p.Remote, p.Input);
+            case PromptKind.Upload: return Upload(p.Input);
             case PromptKind.Analog:
                 try
                 {

@@ -77,6 +77,14 @@ public static class View
             },
         ],
 
+        Screen.Security =>
+        [
+            new Column { Id = ColId.Received, Title = "TIME", Width = 12, Prio = 1 },
+            new Column { Id = ColId.Level, Title = "LEVEL", Width = 8 },
+            new Column { Id = ColId.Source, Title = "KIND", Width = 32 },
+            new Column { Id = ColId.Message, Title = "MESSAGE", Min = 12, Flex = true },
+        ],
+        Screen.Files => [new Column { Id = ColId.Message, Title = "NAME / SIZE / MODE / MODIFIED", Min = 12, Flex = true }],
         Screen.Events =>
         [
             new Column { Id = ColId.Received, Title = "RECEIVED", Width = 12 },
@@ -183,7 +191,8 @@ public static class View
     public static string RowNoun(Screen s) => s switch
     {
         Screen.Points => "point",
-        Screen.Events => "event",
+        Screen.Events or Screen.Security => "event",
+        Screen.Files => "row",
         _ => "line",
     };
 
@@ -378,6 +387,8 @@ public sealed partial class Model
             Screen.Points => ViewPoints(l),
             Screen.Events => ViewEvents(l),
             Screen.Log => ViewLog(l),
+            Screen.Security => ViewSecurity(l),
+            Screen.Files => ViewFiles(l),
             Screen.Help => ViewHelp(l),
             _ => [],
         };
@@ -490,7 +501,9 @@ public sealed partial class Model
                 new Button("Help", "?"),
             ],
 
-            Screen.Log =>
+            Screen.Files => [new Button("Open", "enter"), new Button("Up", "-"), new Button("Refresh", "l"),
+                new Button("Save", "w"), new Button("Upload", "W"), new Button("Delete", "D")],
+            Screen.Log or Screen.Security =>
             [
                 new Button("Follow", "f", Follow),
                 new Button("Filter", "/"),
@@ -569,8 +582,9 @@ public sealed partial class Model
                 "↑↓ move · enter act · d inspect · / filter · < > r sort · b deadband · " +
                 "s range scan · ? help",
             Screen.Events => "↑↓ move · f follow · x clear · / filter · p poll · ? help",
-            Screen.Log => "↑↓ move · f follow · x clear · / filter · ? help",
-            Screen.Help => "↑↓ scroll · tab or 1-5 change screen · q quit",
+            Screen.Files => "enter open · - up · : path · l refresh · w save · W upload · D delete",
+            Screen.Log or Screen.Security => "↑↓ move · f follow · x clear · / filter · ? help",
+            Screen.Help => "↑↓ scroll · tab or 1-7 change screen · q quit",
             _ => "i integrity · p poll · t clock · u/U unsolicited · R restart · " +
                 "click anything · ? help",
         };
@@ -585,6 +599,7 @@ public sealed partial class Model
         var session = (Title: "Session", Lines: OverviewSession());
         var traffic = (Title: "Traffic", Lines: OverviewTraffic());
         var database = (Title: "Database", Lines: OverviewDatabase());
+        var identity = (Title: "Device attributes (a)", Lines: _attributes);
         var activity = (Title: "Recent activity", Lines: OverviewActivity((b.H / 2) - 2));
 
         // Two columns when the terminal can hold them without squeezing the
@@ -593,11 +608,11 @@ public sealed partial class Model
         {
             var colW = (b.W - 1) / 2;
             var left = StackPanels([session, traffic], colW, b.H);
-            var right = StackPanels([database, activity], b.W - 1 - colW, b.H);
+            var right = StackPanels([identity, database, activity], b.W - 1 - colW, b.H);
             return Theme.JoinColumns([left, right], b.H);
         }
 
-        return StackPanels([session, database, traffic, activity], b.W, b.H);
+        return StackPanels([session, identity, database, traffic, activity], b.W, b.H);
     }
 
     /// <summary>
@@ -660,6 +675,7 @@ public sealed partial class Model
             View.Field("state", state),
             View.Field("link up for", up),
             View.Field("indications", View.IinStyled(Iin)),
+            View.Field("security", $"{_security.Count} events, {_alerts} warnings or higher"),
             View.Field("controls", ControlMode(Sbo)),
             View.Field("confirmation", ConfirmText()),
         };
@@ -1328,7 +1344,9 @@ public sealed partial class Model
     {
         (string Key, string What)[] keys =
         [
-            ("1 – 5, tab", "change screen"),
+            ("a", "read device attributes"),
+            ("Files", "enter open · - up · : path · l refresh · w save · W upload · D delete"),
+            ("1 – 7, tab", "change screen"),
             ("↑ ↓ j k", "move the cursor"),
             ("pgup pgdn", "move a page"),
             ("home end g G", "first and last row"),

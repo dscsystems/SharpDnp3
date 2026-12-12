@@ -21,11 +21,11 @@ $ dotnet run --project src/SharpDnp3.Tools.Explorer -- -host 10.0.0.5:20000 -rem
 
 ---
 
-## The five screens
+## The seven screens
 
-`1`–`5`, or `tab`, or click a tab.
+`1`–`7`, or `tab`, or click a tab.
 
-1. **Overview** — the session at a glance, in four panels: **Session** (what is
+1. **Overview** — the session at a glance, including device attributes and **Session** (what is
    being talked to, over what, link state, how long it has been up, the
    outstation's internal indications, and the current control mode), **Database**
    (how many points of each type have been seen), **Traffic** (tasks run,
@@ -39,7 +39,15 @@ $ dotnet run --project src/SharpDnp3.Tools.Explorer -- -host 10.0.0.5:20000 -rem
    arrived under and `SOURCE` the group and variation.
 4. **Log** — what this tool has been doing: connects, polls, controls, protocol
    errors.
-5. **Help** — the full key and mouse reference, also on `?`.
+5. **Files** — browse the outstation directory, preview text or binary data,
+   and transfer files. Previews are limited to 256 KiB. Downloads require a
+   new local filename. Uploads use the local basename in the current remote
+   directory and may replace an existing file. Uploads and deletes require
+   confirmation even with `-no-confirm`.
+6. **Security** — the latest 2,000 security observations from the current
+   device. Use `/` to filter, `e` to export, and `x` to clear the list and the
+   warning count. Explorer observes without enabling rejection policies.
+7. **Help** — the full key and mouse reference, also on `?`.
 
 ---
 
@@ -47,7 +55,10 @@ $ dotnet run --project src/SharpDnp3.Tools.Explorer -- -host 10.0.0.5:20000 -rem
 
 | Key | Does |
 | --- | --- |
-| `1`–`5`, `tab` | change screen |
+| `1`–`7`, `tab` | change screen |
+| `a` | refresh device attributes on Overview and in the log |
+| `enter`, `-`, `:`, `l` | Files — open, go up, enter a path, refresh |
+| `w`, `W`, `D` | Files — save locally, upload, delete |
 | `↑` `↓` `j` `k` | move the cursor |
 | `pgup` `pgdn` | move a page |
 | `home` `end` `g` `G` | first and last row |
@@ -110,6 +121,8 @@ dnp3-explorer -demo
 
 | Flag | Default | Effect |
 | --- | --- | --- |
+| `-file-root PATH` | `/` | first directory to list |
+| `-unsolicited=false` | | skip enabling unsolicited reports at startup |
 | `-no-mouse` | | disable the mouse |
 | `-inline` | | draw inline instead of taking the whole terminal |
 | `-stale DUR` | `30s` | fade points not updated for this long |
@@ -216,6 +229,8 @@ the same reason: **an operator's scrollback is not worth a missed poll.**
 | `Terminal.cs` | raw mode, the alternate screen, input decoding |
 | `Mouse.cs` | hit-testing the frame |
 | `Form.cs` | the connection editor |
+| `Inspection.cs` | device attributes and security observations |
+| `Files.cs` | remote browsing and file transfers |
 | `Export.cs` | CSV output |
 | `Theme.cs` | colours, padding, truncation |
 | `Demo.cs` | the in-process outstation |

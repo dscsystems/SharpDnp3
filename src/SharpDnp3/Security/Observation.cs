@@ -21,6 +21,8 @@ internal sealed class SecurityRuntime : IAsyncDisposable
     private readonly Lock _gate = new();
     private readonly Dictionary<IPAddress, Bucket> _accept = new();
     private readonly ConditionalWeakTable<Stream, SecurityObservation> _connections = new();
+    private readonly HashSet<SecurityObservation> _active = [];
+    private bool _stopped;
     private readonly Bucket _globalAccept = new();
     private readonly Dictionary<string, (long Time, long? Connection)> _duplicates = new();
 
@@ -175,7 +177,52 @@ internal sealed class SecurityRuntime : IAsyncDisposable
 
     public void Submit(SecurityEvent observation) => _dispatch?.Submit(observation);
 
-    public ValueTask DisposeAsync() => _owned?.DisposeAsync() ?? ValueTask.CompletedTask;
+    public SecurityEventStats Stats => _dispatch?.DetailedStats ?? new();
+
+    public void Attach(SecurityObservation observation)
+    {
+        lock (_gate) _active.Add(observation);
+    }
+
+    public void Detach(SecurityObservation observation)
+    {
+        lock (_gate) _active.Remove(observation);
+    }
+
+    // An outstation can serve several peers concurrently. Never attribute an
+    // application event to an arbitrary master.
+    private SecurityObservation? Current
+    {
+        get
+        {
+            lock (_gate) return _active.Count == 1 ? _active.First() : null;
+        }
+    }
+
+    public SecurityPeer? Peer => Current?.PeerInfo;
+
+    public void Report(SecurityEvent observation)
+    {
+        if (!HasSink || Volatile.Read(ref _stopped)) return;
+        ArgumentNullException.ThrowIfNull(observation);
+        if (Current is { } connection)
+        {
+            connection.Emit(observation, observation.Raw);
+            return;
+        }
+
+        Submit(observation with
+        {
+            Role = observation.Role ?? Role,
+            Raw = SecurityObservation.Sample(observation.Raw, Policy.MaxRaw),
+        });
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Volatile.Write(ref _stopped, true);
+        return _owned?.DisposeAsync() ?? ValueTask.CompletedTask;
+    }
 
     internal static string TransportOf(IChannel channel) => channel switch
     {
@@ -229,6 +276,8 @@ internal sealed class SecurityObservation(
         }
     }
 
+    public SecurityPeer PeerInfo => Peer ?? new SecurityPeer { Network = transport, ConnectedAt = _connectedAt };
+
     public bool Disconnect { get; private set; }
     public bool SawData { get; set; }
     public int ConfirmTimeouts { get; set; }
@@ -240,18 +289,14 @@ internal sealed class SecurityObservation(
             return;
         }
 
-        var maximum = Policy.MaxRaw == 0 ? 64 : Policy.MaxRaw;
-        var raw = maximum > 0 && !fragment.IsEmpty && !SecretBearing(fragment)
-            ? fragment[..Math.Min(maximum, fragment.Length)].ToArray()
-            : null;
         runtime.Submit(observation with
         {
-            Role = runtime.Role,
-            Transport = transportOverride ?? transport,
-            ConnId = id,
+            Role = observation.Role ?? runtime.Role,
+            Transport = observation.Transport ?? transportOverride ?? transport,
+            ConnId = observation.ConnId ?? id,
             Peer = (observation.Peer ?? Peer) is { } current
                 ? current with { Network = current.Network ?? transport } : null,
-            Raw = raw,
+            Raw = Sample(fragment, Policy.MaxRaw),
         });
     }
 
@@ -541,6 +586,12 @@ internal sealed class SecurityObservation(
         Disconnect |= action == SecurityAction.Disconnected;
         Emit(new(kind) { Action = action, Value = bucket ?? (kind == SecurityEventKind.FloodFrames ? "frames" : null) });
         return action;
+    }
+
+    internal static byte[]? Sample(ReadOnlySpan<byte> fragment, int maximum)
+    {
+        if (maximum < 0 || fragment.IsEmpty || SecretBearing(fragment)) return null;
+        return fragment[..Math.Min(maximum == 0 ? 64 : maximum, fragment.Length)].ToArray();
     }
 
     private static bool SecretBearing(ReadOnlySpan<byte> fragment)

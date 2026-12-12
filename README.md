@@ -16,7 +16,7 @@ $ dotnet add package SharpDnp3
 .NET 10 or newer. One assembly, `SharpDnp3.dll`. The only package reference is
 `System.IO.Ports`, and it is reached only from `SerialChannel`.
 
-**Status: pre-1.0.** The version is `0.1.0` and the API is not stable yet. Pin a
+**Status: pre-1.0.** The version is `0.9.1` and the API is not stable yet. Pin a
 version. Nothing here is a certified conformance claim — see
 [before you put it in a substation](docs/user-guide.md#before-you-put-it-in-a-substation).
 
@@ -106,8 +106,8 @@ One archive holds all four tools — `dnp3-explorer`, `dnp3-master`,
 `dnp3-outstation` and `dnp3-decode` — sharing a single copy of the runtime:
 
 ```console
-$ tar xzf SharpDnp3-tools-0.1.0-linux-x64.tar.gz
-$ cd SharpDnp3-0.1.0-linux-x64
+$ tar xzf SharpDnp3-tools-0.9.1-linux-x64.tar.gz
+$ cd SharpDnp3-0.9.1-linux-x64
 $ ./dnp3-outstation            # a simulated substation on :20000
 $ ./dnp3-explorer -host 127.0.0.1:20000
 ```
@@ -122,7 +122,7 @@ The macOS binaries are not signed or notarised, so Gatekeeper will refuse them
 until the quarantine attribute is cleared:
 
 ```console
-$ xattr -dr com.apple.quarantine SharpDnp3-0.1.0-osx-arm64/
+$ xattr -dr com.apple.quarantine SharpDnp3-0.9.1-osx-arm64/
 ```
 
 Building the tools yourself is `dotnet publish` away — see [building and
@@ -235,7 +235,8 @@ $ GO_DNP3_BIN=/path/to/go-dnp3/bin OPENDNP3_BIN=/path/to/opendnp3/build/bin \
 a small master/outstation built on go-dnp3's public packages that reaches the
 extended services the stock binaries do not (Secure Authentication, datasets,
 frozen analogs, command events, file authentication, time intervals, virtual
-terminals, the management function codes). One script builds all three:
+terminals, the management function codes). The same script builds the fourth
+peer, `goprobe`, for Go master reads of device attributes and files.
 
 ```console
 $ testdata/interop/gopeer/build.sh /path/to/go-dnp3 /tmp/go-dnp3-bin

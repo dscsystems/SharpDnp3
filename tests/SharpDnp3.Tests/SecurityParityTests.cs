@@ -18,6 +18,77 @@ namespace SharpDnp3.Tests;
 public sealed class SecurityParityTests
 {
     [Fact]
+    public async Task ApplicationEventsUseSessionIdentityAndSnapshotCounters()
+    {
+        var events = new ConcurrentQueue<SecurityEvent>();
+        var policy = new SecurityPolicy { Sink = events.Enqueue, MaxRaw = 2 };
+        var pair = new TestPair(c => c.Security = policy, c => c.Security = policy);
+        await using (pair)
+        {
+            await pair.WaitConnectedAsync();
+            await pair.Master.IntegrityPollAsync();
+            Assert.Equal("pipe", pair.Master.PeerInfo?.Network);
+            Assert.Equal("pipe", pair.Outstation.PeerInfo?.Network);
+            var before = pair.Master.SecurityStats;
+            byte[] raw = [0xc0, 1, 60, 1];
+            var observation = new SecurityEvent("app.review") { Raw = raw, Category = "application" };
+            pair.Master.ReportCyberEvent(observation);
+            pair.Master.ReportCyberEvent(observation);
+            raw[0] = 0;
+            pair.Outstation.ReportCyberEvent(observation with { Raw = [0xc0, (byte)FuncCode.AuthRequest, 1] });
+            Assert.False(before.ByKind.ContainsKey("app.review"));
+        }
+
+        Assert.Null(pair.Master.PeerInfo);
+        Assert.Null(pair.Outstation.PeerInfo);
+        var stats = pair.Master.SecurityStats;
+        Assert.Equal(2, stats.ByKind["app.review"]);
+        Assert.Equal(2, stats.ByCategory["application"]);
+        Assert.True(stats.Aggregated >= 1);
+        Assert.Equal(1, pair.Outstation.SecurityStats.ByKind["app.review"]);
+        var connected = Assert.Single(events, e => e.Kind == SecurityEventKind.ConnConnected);
+        var first = Assert.Single(events, e => e.Kind == "app.review" && e.Role == "master" && e.FirstSeen == null);
+        Assert.Equal(connected.ConnId, first.ConnId);
+        Assert.Equal(new byte[] { 0xc0, 1 }, first.Raw);
+        Assert.Null(Assert.Single(events, e => e.Kind == "app.review" && e.Role == "outstation").Raw);
+    }
+
+    [Fact]
+    public async Task MultiMasterApplicationEventsDoNotGuessAPeer()
+    {
+        var events = new ConcurrentQueue<SecurityEvent>();
+        await using (var fixture = new MultiMasterFixture(c => c.Security = new() { Sink = events.Enqueue }))
+        {
+            var first = fixture.AddMaster(1);
+            var second = fixture.AddMaster(2);
+            await MultiMasterFixture.WaitConnectedAsync(first, second);
+            await first.Session.IntegrityPollAsync();
+            await second.Session.IntegrityPollAsync();
+            Assert.Null(fixture.Outstation.PeerInfo);
+            fixture.Outstation.ReportCyberEvent(new SecurityEvent("app.notice"));
+        }
+        var notice = Assert.Single(events, e => e.Kind == "app.notice");
+        Assert.Null(notice.ConnId);
+        Assert.Null(notice.Peer);
+        Assert.Equal("outstation", notice.Role);
+    }
+
+    [Fact]
+    public void ChannelAndLoggerSinksHandleBackpressureAndSeverity()
+    {
+        var channel = System.Threading.Channels.Channel.CreateBounded<SecurityEvent>(1);
+        var sink = new SecurityChannelSink(channel.Writer);
+        using var text = new StringWriter();
+        var report = SecurityEventSinks.FanOut(sink.HandleEvent,
+            SecurityEventSinks.Logger(new TextWriterDnp3Logger(text, Dnp3LogLevel.Warn)));
+        report(new SecurityEvent("app.info") { Severity = SecuritySeverity.Info });
+        report(new SecurityEvent("app.alert") { Severity = SecuritySeverity.Alert });
+        Assert.Equal(1, sink.Dropped);
+        Assert.DoesNotContain("app.info", text.ToString());
+        Assert.Contains("app.alert", text.ToString());
+    }
+
+    [Fact]
     public async Task ReadOnlyPolicyStillAllowsPolling()
     {
         var events = new ConcurrentQueue<SecurityEvent>();

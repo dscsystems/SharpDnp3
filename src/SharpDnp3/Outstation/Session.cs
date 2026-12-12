@@ -888,6 +888,7 @@ public sealed partial class OutstationSession
         }
 
         await using var security = _cfg.Security is { } policy ? new SecurityRuntime(policy, "outstation") : null;
+        _reporting = security;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var ct = linked.Token;
 
@@ -1082,6 +1083,7 @@ public sealed partial class OutstationSession
 
         var a = Attach(channel, conn);
         a.Stack.Security = observation;
+        if (observation is not null) security!.Attach(observation);
         a.Stack.Security?.Emit(new(SecurityEventKind.ConnAccepted));
         try
         {
@@ -1097,6 +1099,7 @@ public sealed partial class OutstationSession
         }
         finally
         {
+            if (observation is not null) security!.Detach(observation);
             Detach(a);
             if (observation is not null)
             {

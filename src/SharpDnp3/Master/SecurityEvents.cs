@@ -9,8 +9,19 @@ using SharpDnp3.Stack;
 
 namespace SharpDnp3.Master;
 
-public sealed partial class MasterSession
+public sealed partial class MasterSession : ISecurityReporter
 {
+    private volatile SecurityRuntime? _reporting;
+
+    /// <summary>The active peer, or null without a policy or a unique active connection.</summary>
+    public SecurityPeer? PeerInfo => _reporting?.Peer;
+
+    /// <summary>Security counters for the current or last run, shared when using a shared dispatcher.</summary>
+    public SecurityEventStats SecurityStats => _reporting?.Stats ?? new();
+
+    /// <inheritdoc/>
+    public void ReportCyberEvent(SecurityEvent observation) => _reporting?.Report(observation);
+
     private Iin _lastReportedIin;
     private Class _unsolicitedDisabled;
     private static readonly Iin RequestErrors =

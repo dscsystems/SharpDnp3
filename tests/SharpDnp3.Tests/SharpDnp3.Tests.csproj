@@ -21,6 +21,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../src/SecurityOptions.cs" Link="SecurityOptions.cs" />
+    <ProjectReference Include="../../src/SharpDnp3.Tools.Explorer/SharpDnp3.Tools.Explorer.csproj" />
     <ProjectReference Include="../../src/SharpDnp3/SharpDnp3.csproj" />
   </ItemGroup>
 

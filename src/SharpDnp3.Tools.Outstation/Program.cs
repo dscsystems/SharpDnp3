@@ -17,6 +17,7 @@
 
 using System.Globalization;
 using SharpDnp3;
+using SharpDnp3.Tools;
 using SharpDnp3.Channels;
 using SharpDnp3.Outstation;
 using SharpDnp3.Tools.Outstation;
@@ -38,52 +39,80 @@ var verbose = false;
 var quiet = false;
 var injections = new List<string>();
 
-for (var i = 0; i < args.Length; i++)
-{
-    switch (args[i])
-    {
-        case "-listen" when i + 1 < args.Length: listen = args[++i]; break;
-        case "-serial" when i + 1 < args.Length: serial = args[++i]; break;
-        case "-baud" when i + 1 < args.Length:
-            baud = int.Parse(args[++i], CultureInfo.InvariantCulture);
-            break;
-        case "-udp": useUdp = true; break;
-        case "-tls-cert" when i + 1 < args.Length: tlsCert = args[++i]; break;
-        case "-tls-key" when i + 1 < args.Length: tlsKey = args[++i]; break;
-        case "-tls-ca" when i + 1 < args.Length: tlsCa = args[++i]; break;
-        case "-config" when i + 1 < args.Length: configFile = args[++i]; break;
-        case "-address" when i + 1 < args.Length:
-            addressOverride = ushort.Parse(args[++i], CultureInfo.InvariantCulture);
-            break;
-        case "-master" when i + 1 < args.Length:
-            masterOverride = ushort.Parse(args[++i], CultureInfo.InvariantCulture);
-            break;
-        case "-max-masters" when i + 1 < args.Length:
-            maxMasters = int.Parse(args[++i], CultureInfo.InvariantCulture);
-            break;
-        case "-inject" when i + 1 < args.Length: injections.Add(args[++i]); break;
-        case "-unsolicited": unsolicited = true; break;
-        case "-points": printPoints = true; break;
-        case "-v": verbose = true; break;
-        case "-q": quiet = true; break;
-        case "-h" or "--help": Usage(); return 0;
-        default:
-            Console.Error.WriteLine($"dnp3-outstation: unknown argument {args[i]}");
-            Usage();
-            return 1;
-    }
-}
-
+var idle = TimeSpan.Zero;
+var busy = BusyPolicy.Backlog;
+string? directory = null;
+bool filesReadOnly = false, noFiles = false, noAttributes = false;
+await using var security = new SecurityOptions();
 PlantConfig plant;
 try
 {
+    for (var i = 0; i < args.Length; i++)
+    {
+        switch (args[i])
+        {
+            case "-listen" when i + 1 < args.Length: listen = args[++i]; break;
+            case "-serial" when i + 1 < args.Length: serial = args[++i]; break;
+            case "-baud" when i + 1 < args.Length:
+                baud = int.Parse(args[++i], CultureInfo.InvariantCulture);
+                break;
+            case "-udp": useUdp = true; break;
+            case "-tls-cert" when i + 1 < args.Length: tlsCert = args[++i]; break;
+            case "-tls-key" when i + 1 < args.Length: tlsKey = args[++i]; break;
+            case "-tls-ca" when i + 1 < args.Length: tlsCa = args[++i]; break;
+            case "-config" when i + 1 < args.Length: configFile = args[++i]; break;
+            case "-address" when i + 1 < args.Length:
+                addressOverride = ushort.Parse(args[++i], CultureInfo.InvariantCulture);
+                break;
+            case "-master" when i + 1 < args.Length:
+                masterOverride = ushort.Parse(args[++i], CultureInfo.InvariantCulture);
+                break;
+            case "-max-masters" when i + 1 < args.Length:
+                maxMasters = int.Parse(args[++i], CultureInfo.InvariantCulture);
+                break;
+            case "-inject" when i + 1 < args.Length: injections.Add(args[++i]); break;
+            case "-unsolicited": unsolicited = true; break;
+            case "-points": printPoints = true; break;
+            case "-v": verbose = true; break;
+            case "-q": quiet = true; break;
+            case "-events" when i + 1 < args.Length: security.Events = args[++i]; break;
+            case "-events-min" when i + 1 < args.Length: security.Minimum = args[++i]; break;
+            case "-write-timeout" when i + 1 < args.Length: security.WriteTimeout = ParseTimeout(args[++i]); break;
+            case "-idle-timeout" when i + 1 < args.Length: idle = ParseTimeout(args[++i]); break;
+            case "-busy-reject": busy = BusyPolicy.Reject; break;
+            case "-allow-peer" when i + 1 < args.Length: security.AddPeers(args[++i]); break;
+            case "-allowed-master" when i + 1 < args.Length: security.AddMasters(args[++i]); break;
+            case "-reject-unlisted": security.RejectUnlisted = true; break;
+            case "-reject-unexpected-master": security.RejectUnexpectedMaster = true; break;
+            case "-read-only": security.ReadOnly = true; break;
+            case "-flood-action" when i + 1 < args.Length: security.Flood = args[++i]; break;
+            case "-files" when i + 1 < args.Length: directory = args[++i]; break;
+            case "-files-read-only": filesReadOnly = true; break;
+            case "-no-files": noFiles = true; break;
+            case "-no-attributes": noAttributes = true; break;
+            case "-h" or "-help" or "--help": Usage(); return 0;
+            default:
+                Console.Error.WriteLine($"dnp3-outstation: unknown argument {args[i]}");
+                Usage();
+                return 1;
+        }
+    }
+
+    if (idle < TimeSpan.Zero) throw new FormatException("-idle-timeout must be nonnegative");
+    if (busy == BusyPolicy.Reject && maxMasters > 1)
+        throw new FormatException("-busy-reject requires a single master");
     plant = configFile is null ? PlantConfig.Default() : PlantConfig.Load(configFile);
+    if (directory is not null) plant.Files.Directory = directory;
+    plant.Files.ReadOnly |= filesReadOnly;
+    plant.Files.Disabled |= noFiles;
+    plant.Device.Disabled |= noAttributes;
+    if (!printPoints) security.Open();
     foreach (var spec in injections)
     {
         PlantConfig.ParseInjection(plant.Inject, spec);
     }
 }
-catch (Exception ex) when (ex is IOException or FormatException or InvalidOperationException)
+catch (Exception ex) when (ex is IOException or FormatException or InvalidOperationException or OverflowException or ArgumentException or UnauthorizedAccessException)
 {
     Console.Error.WriteLine("dnp3-outstation: " + ex.Message);
     return 1;
@@ -110,8 +139,22 @@ if (printPoints)
 var level = quiet ? Dnp3LogLevel.Error : verbose ? Dnp3LogLevel.Debug : Dnp3LogLevel.Info;
 var log = new TextWriterDnp3Logger(Console.Error, level);
 
+SharpDnp3.Outstation.FileConfig fileConfig;
+try
+{
+    fileConfig = BuildFileConfig(plant);
+}
+catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine("dnp3-outstation: " + ex.Message);
+    return 1;
+}
+
 var config = new OutstationConfig
 {
+    Security = security.Policy,
+    WriteTimeout = security.WriteTimeout,
+    IdleTimeout = idle,
     LocalAddr = plant.Address,
     RemoteAddr = plant.Master,
     Database = plant.DatabaseConfig(),
@@ -130,7 +173,7 @@ var config = new OutstationConfig
         HoldTime = TimeSpan.FromMilliseconds(200),
         MaxEvents = 50,
     },
-    Files = BuildFileConfig(plant),
+    Files = fileConfig,
 };
 
 var attributes = plant.Device.ToAttributes();
@@ -197,6 +240,9 @@ finally
 
 return 0;
 
+static TimeSpan ParseTimeout(string value) =>
+    value == "0" ? TimeSpan.Zero : PlantConfig.ParseDuration(value);
+
 IChannel BuildChannel()
 {
     if (serial is not null)
@@ -216,10 +262,10 @@ IChannel BuildChannel()
             CertFile = tlsCert ?? "",
             KeyFile = tlsKey ?? "",
             CaFile = tlsCa ?? "",
-        });
+        }) { Busy = busy };
     }
 
-    return new TcpServerChannel(listen);
+    return new TcpServerChannel(listen) { Busy = busy };
 }
 
 // Drives the plant on a fixed tick, and applies whatever faults were injected.
@@ -284,6 +330,25 @@ static void Usage() => Console.Error.Write(
       -max-masters N      serve up to N masters at once, over TCP or TLS
                           (default 1; each holds its own event queue)
       -points             print the point list and exit
+
+    Security and connections:
+      -events json|FILE   write JSON lines to stderr or append to FILE
+      -events-min LEVEL   info, notice, warning, alert or critical
+      -write-timeout DUR  bound a stalled write (default disabled)
+      -idle-timeout DUR   probe idle connections (default disabled)
+      -busy-reject        reject extra TCP or TLS clients immediately
+      -allow-peer IP/CIDR expected peers (repeatable or comma-separated)
+      -reject-unlisted    reject peers outside the list
+      -allowed-master N   expected link addresses (repeatable or comma-separated)
+      -reject-unexpected-master  drop frames outside the master list
+      -read-only          refuse changes except time writes
+      -flood-action MODE  observe, throttle or disconnect
+
+    Device services:
+      -files DIR          serve files from DIR
+      -files-read-only    refuse writes and deletes
+      -no-files           disable file transfer
+      -no-attributes      disable device attributes
 
     Fault injection (repeatable):
       -inject event-storm=N       generate N binary events per second

@@ -39,6 +39,12 @@ require standing up the whole recorder.
 
 One of `-config`, `-host` or `-serial` is required.
 
+### Security and connections
+
+Use `-events json` for JSON lines on stderr or `-events PATH` to append to a
+file. Set `-events-min` to filter by severity and `-write-timeout 5s` to
+bound stalled writes. See [security options](../../docs/security.md#command-line-tools).
+
 ### Polling
 
 | Flag | Default | Effect |

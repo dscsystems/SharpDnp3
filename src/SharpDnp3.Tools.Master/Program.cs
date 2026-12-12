@@ -23,6 +23,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using SharpDnp3;
 using SharpDnp3.Master;
+using SharpDnp3.Tools;
 using SharpDnp3.Tools.Master;
 
 string? configPath = null;
@@ -41,6 +42,7 @@ var verbose = false;
 var quiet = false;
 var rest = new List<string>();
 
+await using var security = new SecurityOptions();
 for (var i = 0; i < args.Length; i++)
 {
     try
@@ -69,7 +71,10 @@ for (var i = 0; i < args.Length; i++)
             case "-unsolicited": unsolicited = true; break;
             case "-v": verbose = true; break;
             case "-q": quiet = true; break;
-            case "-h" or "--help": Usage(); return 0;
+            case "-events" when i + 1 < args.Length: security.Events = args[++i]; break;
+            case "-events-min" when i + 1 < args.Length: security.Minimum = args[++i]; break;
+            case "-write-timeout" when i + 1 < args.Length: security.WriteTimeout = GoDuration.Parse(args[++i]); break;
+            case "-h" or "-help" or "--help": Usage(); return 0;
             default:
                 // Anything that is not a flag starts the subcommand, and
                 // everything after it belongs to that subcommand rather than
@@ -86,11 +91,21 @@ for (var i = 0; i < args.Length; i++)
                 break;
         }
     }
-    catch (Exception ex) when (ex is FormatException or OverflowException)
+    catch (Exception ex) when (ex is FormatException or OverflowException or ArgumentException)
     {
         Console.Error.WriteLine($"dnp3-master: {args[i]}: {ex.Message}");
         return 1;
     }
+}
+
+try
+{
+    security.Open();
+}
+catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or ArgumentException)
+{
+    Console.Error.WriteLine("dnp3-master: " + ex.Message);
+    return 1;
 }
 
 var level = quiet ? Dnp3LogLevel.Error : verbose ? Dnp3LogLevel.Debug : Dnp3LogLevel.Info;
@@ -192,7 +207,7 @@ Console.WriteLine("Press Ctrl-C to stop.");
 
 try
 {
-    await Runner.RunAsync(cfg, recorder, snapshot, log, listen, cts.Token).ConfigureAwait(false);
+    await Runner.RunAsync(cfg, recorder, snapshot, log, listen, security, cts.Token).ConfigureAwait(false);
 }
 finally
 {
@@ -293,6 +308,8 @@ async Task<int> DeviceCommandAsync(string verb, List<string> operands)
 
     var session = new MasterSession(new MasterConfig
     {
+        Security = security.Policy,
+        WriteTimeout = security.WriteTimeout,
         LocalAddr = local,
         RemoteAddr = remote,
         ResponseTimeout = timeout,
@@ -455,7 +472,7 @@ async Task<int> OperateAsync(List<string> operands)
     {
         index = ushort.Parse(operands[1], CultureInfo.InvariantCulture);
     }
-    catch (Exception ex) when (ex is FormatException or OverflowException)
+    catch (Exception ex) when (ex is FormatException or OverflowException or ArgumentException)
     {
         Console.Error.WriteLine($"dnp3-master: index \"{operands[1]}\": {ex.Message}");
         return 1;
@@ -515,6 +532,8 @@ async Task<int> OperateAsync(List<string> operands)
 
     var session = new MasterSession(new MasterConfig
     {
+        Security = security.Policy,
+        WriteTimeout = security.WriteTimeout,
         LocalAddr = local,
         RemoteAddr = remote,
         ResponseTimeout = timeout,
@@ -585,6 +604,11 @@ static void Usage() => Console.Error.Write(
       -baud RATE       serial line rate                  (default 9600)
       -local N         master link address               (default 1)
       -remote N        outstation link address           (default 10)
+
+    Security and connections:
+      -events json|FILE   write JSON lines to stderr or append to FILE
+      -events-min LEVEL   info, notice, warning, alert or critical
+      -write-timeout DUR  bound a stalled write (default disabled)
 
     Polling:
       -poll DUR        event class poll interval         (default 5s, 0 disables)

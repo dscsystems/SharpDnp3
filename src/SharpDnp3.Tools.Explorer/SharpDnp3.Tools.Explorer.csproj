@@ -10,6 +10,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SharpDnp3.Tests" />
+    <Compile Include="../SharpDnp3.Tools.Outstation/MemoryFiles.cs" Link="MemoryFiles.cs" />
     <ProjectReference Include="../SharpDnp3/SharpDnp3.csproj" />
   </ItemGroup>
 

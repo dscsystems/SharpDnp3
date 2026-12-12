@@ -20,6 +20,23 @@ public sealed record SecurityDispatcherOptions
 /// <summary>Snapshot of delivery counters.</summary>
 public readonly record struct SecurityDispatcherStats(long Submitted, long Dropped, long Delivered, long SinkErrors);
 
+/// <summary>Snapshot of processed observations, including repeats folded into aggregates.</summary>
+public sealed record SecurityEventStats
+{
+    /// <summary>Counts before aggregation, grouped by kind.</summary>
+    public IReadOnlyDictionary<string, long> ByKind { get; init; } = new Dictionary<string, long>();
+    /// <summary>Counts before aggregation, grouped by category.</summary>
+    public IReadOnlyDictionary<string, long> ByCategory { get; init; } = new Dictionary<string, long>();
+    /// <summary>Observations delivered to the sink.</summary>
+    public long Delivered { get; init; }
+    /// <summary>Repeated observations folded into summaries.</summary>
+    public long Aggregated { get; init; }
+    /// <summary>Observations lost to a full queue.</summary>
+    public long Dropped { get; init; }
+    /// <summary>Exceptions raised by the sink.</summary>
+    public long SinkErrors { get; init; }
+}
+
 /// <summary>Delivers security events without blocking the protocol sessions that submit them.</summary>
 public sealed class SecurityDispatcher : IAsyncDisposable
 {
@@ -28,6 +45,10 @@ public sealed class SecurityDispatcher : IAsyncDisposable
     private readonly Channel<SecurityEvent> _queue;
     private readonly Task _worker;
     private readonly Dictionary<AggregateKey, Aggregate> _aggregates = new();
+    private readonly Lock _counts = new();
+    private readonly Dictionary<string, long> _byKind = [];
+    private readonly Dictionary<string, long> _byCategory = [];
+    private long _aggregated;
     private long _submitted;
     private long _dropped;
     private long _delivered;
@@ -68,6 +89,27 @@ public sealed class SecurityDispatcher : IAsyncDisposable
     public SecurityDispatcherStats Stats => new(
         Interlocked.Read(ref _submitted), Interlocked.Read(ref _dropped),
         Interlocked.Read(ref _delivered), Interlocked.Read(ref _sinkErrors));
+
+    /// <summary>Returns independent copies of the event counters for all sessions sharing this dispatcher.</summary>
+    public SecurityEventStats DetailedStats
+    {
+        get
+        {
+            lock (_counts)
+            {
+                var totals = Stats;
+                return new SecurityEventStats
+                {
+                    ByKind = new Dictionary<string, long>(_byKind),
+                    ByCategory = new Dictionary<string, long>(_byCategory),
+                    Aggregated = _aggregated,
+                    Delivered = totals.Delivered,
+                    Dropped = totals.Dropped,
+                    SinkErrors = totals.SinkErrors,
+                };
+            }
+        }
+    }
 
     /// <summary>Flushes queued events and aggregates, then stops delivery.</summary>
     public async ValueTask DisposeAsync()
@@ -122,6 +164,12 @@ public sealed class SecurityDispatcher : IAsyncDisposable
 
     private void Process(SecurityEvent observation)
     {
+        lock (_counts)
+        {
+            _byKind[observation.Kind] = _byKind.GetValueOrDefault(observation.Kind) + 1;
+            _byCategory[observation.Category!] = _byCategory.GetValueOrDefault(observation.Category!) + 1;
+        }
+
         if (_options.AggregateWindow <= TimeSpan.Zero ||
             SecurityEventKind.Catalog.TryGetValue(observation.Kind, out var info) && info.AlwaysDeliver)
         {
@@ -134,6 +182,7 @@ public sealed class SecurityDispatcher : IAsyncDisposable
             observation.AppFunc, observation.Group, observation.Variation, observation.Index);
         if (_aggregates.TryGetValue(key, out var aggregate))
         {
+            lock (_counts) _aggregated++;
             aggregate.Count += observation.Count;
             aggregate.Latest = observation;
             return;

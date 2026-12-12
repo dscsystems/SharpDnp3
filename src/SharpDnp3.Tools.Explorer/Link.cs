@@ -26,6 +26,7 @@ public readonly record struct LinkParams
 {
     /// <summary>Whether to run a simulated outstation in-process.</summary>
     public bool Demo { get; init; }
+    public bool DisableUnsolicited { get; init; }
 
     /// <summary>The serial port, when the device is on one.</summary>
     public string Serial { get; init; }
@@ -387,7 +388,12 @@ public sealed class Supervisor
                 ResponseTimeout = p.Timeout,
                 IntegrityOnStartup = true,
                 DisableUnsolOnStartup = true,
-                UnsolClassMask = Class.Class123,
+                UnsolClassMask = p.DisableUnsolicited ? 0 : Class.Class123,
+                Security = new Security.SecurityPolicy
+                {
+                    DisableMacLookup = true,
+                    Sink = e => _conn.Push(new SecurityMsg(p, e)),
+                },
                 KeepAlive = TimeSpan.FromSeconds(30),
                 // The explorer draws the terminal, so nothing else may write to
                 // it. What the operator needs to see arrives as messages and

@@ -91,3 +91,56 @@ appear as `mac_source: gateway`. Pinning uses the peer's own MAC.
 
 TLS failure detail varies with the operating system's TLS backend. All
 rejected or timed-out handshakes are reported when a sink is configured.
+
+## Application events
+
+Both session types implement `ISecurityReporter`. A handler can use the
+session to report an application decision through the configured sink.
+
+```csharp
+outstation.ReportCyberEvent(new SecurityEvent("site.maintenance_started")
+{
+    Category = "site",
+    Severity = SecuritySeverity.Notice,
+    Detail = "Local operator enabled maintenance mode",
+});
+```
+
+Reporting is a no-op without a sink or dispatcher. The session adds the
+role and, when exactly one connection is active, the transport and connection
+ID. `PeerInfo` returns the current peer under the same single-connection
+condition with a security policy enabled. With several masters, a session-wide
+observation leaves the connection unspecified. Protocol events still identify
+their individual connections. Keep sensitive values out of free-text fields.
+
+`SecurityStats` gives a snapshot of the dispatcher's counts by kind and
+category before aggregation, along with delivered, aggregated, dropped and
+sink error totals. A shared dispatcher gives all its sessions the same totals.
+The worker updates these counts asynchronously. After shutdown, the last
+run's counters remain available. `SecurityDispatcher.DetailedStats` exposes
+the same snapshot directly.
+
+Use `SecurityEventSinks.Logger(logger)` for structured logging. To forward
+events to a bounded .NET channel, pass `new SecurityChannelSink(writer).HandleEvent`
+as the sink. Keep the sink instance to inspect `Dropped`. Use the channel's
+default Wait mode so `TryWrite` reports a full queue.
+
+## Command-line tools
+
+Both tools accept `-events json` for standard error or `-events PATH` to
+append JSON lines to a file. Set `-events-min` to `info` (default), `notice`,
+`warning`, `alert` or `critical`. The master shares a dispatcher across all
+configured sites. Place flags before any master subcommand.
+
+```console
+$ dnp3-outstation -listen 127.0.0.1:20000 -events station.jsonl -allow-peer 127.0.0.1 -reject-unlisted -allowed-master 1 -reject-unexpected-master -read-only
+$ dnp3-master -host 127.0.0.1:20000 -events master.jsonl -write-timeout 5s attributes
+```
+
+Both tools support `-write-timeout`. The outstation also accepts
+`-idle-timeout` and `-busy-reject` for a single-master TCP or TLS listener.
+Repeat `-allow-peer` (IP addresses or CIDRs) and `-allowed-master` (link
+addresses), or separate values with commas. Each list reports unexpected
+peers by default. Its corresponding rejection flag enables enforcement.
+`-read-only` allows time writes. `-flood-action` accepts `observe` (default),
+`throttle` or `disconnect`. Enforcement works independently of event output.

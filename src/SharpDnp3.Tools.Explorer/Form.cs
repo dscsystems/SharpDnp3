@@ -230,6 +230,7 @@ public sealed partial class Model
             // A different device, so the old measurements are not this device's.
             // Keeping them would leave an operator reading values that were
             // never polled from the thing they are now connected to.
+            _expectedDevice = p;
             ForgetDevice();
             AddLog("info", string.Format(
                 CultureInfo.InvariantCulture,
@@ -247,6 +248,12 @@ public sealed partial class Model
     /// <summary>Drops everything that described the previous outstation.</summary>
     private void ForgetDevice()
     {
+        ClearSecurity();
+        _attributes = [];
+        _listing++;
+        _directory = null;
+        _files = [];
+        _preview = null;
         Points = [];
         PointsOrder = [];
         Events = [];

@@ -57,6 +57,10 @@ public static class Demo
         {
             await sim.Session.RunAsync(channel, cancellationToken).ConfigureAwait(false);
         }
+        catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Cancellation can close the pipe during the final unsolicited write.
+        }
         catch (Exception ex) when (ex is OperationCanceledException or Dnp3Exception or IOException)
         {
             // The demo device goes away with the connection it was built for.
@@ -99,6 +103,14 @@ public sealed class DemoOutstation : ICommandHandler
         Session = new OutstationSession(
             new OutstationConfig
             {
+                Unsolicited = new UnsolicitedConfig { Enabled = true, HoldTime = TimeSpan.FromMilliseconds(500) },
+                Attributes = { DeviceAttribute.String(252, "DSC Systems"), DeviceAttribute.String(250, "SharpDnp3 demo RTU"),
+                    DeviceAttribute.String(242, "1.0.0-demo") },
+                Files = new FileConfig
+                {
+                    Handler = new Tools.Outstation.MemoryFileHandler("SharpDnp3 demo RTU\n",
+                        "6 binary inputs, 6 analog inputs, 2 counters\n", "address: 10\nmaster: 1\n", false),
+                },
                 LocalAddr = 10,
                 RemoteAddr = 1,
                 Database = new DatabaseConfig

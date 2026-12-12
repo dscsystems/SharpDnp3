@@ -52,6 +52,10 @@ public sealed record SecurityEvent(string Kind)
     public SecuritySeverity Severity { get; init; }
     /// <summary>How the stack handled the observation.</summary>
     public SecurityAction Action { get; init; }
+    /// <summary>Local endpoint associated with the event.</summary>
+    public string? Local { get; init; }
+    /// <summary>Error reported by the application or transport.</summary>
+    public string? Error { get; init; }
     /// <summary>Role of the session that observed the event.</summary>
     public string? Role { get; init; }
     /// <summary>Transport carrying the connection.</summary>
@@ -171,8 +175,32 @@ public sealed record SecurityTlsPeer(
     public bool Verified { get; init; }
 }
 
+/// <summary>Reports application observations through the session's security policy.</summary>
+public interface ISecurityReporter
+{
+    /// <summary>Queues an observation, adding the current connection identity when unambiguous.</summary>
+    void ReportCyberEvent(SecurityEvent observation);
+}
+
 /// <summary>Receives events on the dispatcher's delivery task.</summary>
 public delegate void SecurityEventSink(SecurityEvent observation);
+
+/// <summary>Forwards observations without waiting for a reader. Use a bounded channel in Wait mode to count full writes.</summary>
+public sealed class SecurityChannelSink(System.Threading.Channels.ChannelWriter<SecurityEvent> writer)
+{
+    private readonly System.Threading.Channels.ChannelWriter<SecurityEvent> _writer =
+        writer ?? throw new ArgumentNullException(nameof(writer));
+    private long _dropped;
+
+    /// <summary>Number of writes rejected by the channel.</summary>
+    public long Dropped => Interlocked.Read(ref _dropped);
+
+    /// <summary>Pass this method as the policy sink. The caller owns the channel.</summary>
+    public void HandleEvent(SecurityEvent observation)
+    {
+        if (!_writer.TryWrite(observation)) Interlocked.Increment(ref _dropped);
+    }
+}
 
 /// <summary>Composes event sinks.</summary>
 public static class SecurityEventSinks
@@ -187,6 +215,26 @@ public static class SecurityEventSinks
             new JsonStringEnumConverter<SecurityAction>(JsonNamingPolicy.SnakeCaseLower),
         },
     };
+
+    /// <summary>Writes structured records to a protocol logger without including raw octets.</summary>
+    public static SecurityEventSink Logger(IDnp3Logger logger)
+    {
+        ArgumentNullException.ThrowIfNull(logger);
+        return e =>
+        {
+            var level = e.Severity switch
+            {
+                >= SecuritySeverity.Alert => Dnp3LogLevel.Error,
+                SecuritySeverity.Warning => Dnp3LogLevel.Warn,
+                _ => Dnp3LogLevel.Info,
+            };
+            if (!logger.IsEnabled(level)) return;
+            logger.Log(level, e.Detail ?? e.Kind, ("kind", e.Kind), ("severity", e.Severity),
+                ("category", e.Category), ("action", e.Action), ("role", e.Role), ("conn", e.ConnId),
+                ("peer", e.Peer?.Remote), ("src", e.LinkSrc), ("dest", e.LinkDest), ("func", e.AppFunc),
+                ("index", e.Index), ("count", e.Count), ("error", e.Error));
+        };
+    }
 
     /// <summary>Writes each event as one JSON line. The caller owns the writer.</summary>
     public static SecurityEventSink JsonLines(TextWriter writer) => observation =>

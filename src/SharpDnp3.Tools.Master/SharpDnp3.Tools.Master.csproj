@@ -14,6 +14,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../SecurityOptions.cs" Link="SecurityOptions.cs" />
     <ProjectReference Include="../SharpDnp3/SharpDnp3.csproj" />
   </ItemGroup>
 

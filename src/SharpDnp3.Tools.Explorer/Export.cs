@@ -77,6 +77,20 @@ public sealed partial class Model
 
                 break;
 
+            case Screen.Security:
+                name = "dnp3-security-" + stamp + ".csv";
+                rows.Add(["time", "device", "severity", "kind", "action", "count", "message"]);
+                foreach (var e in VisibleSecurity())
+                    rows.Add([e.Time.ToString(CsvTimeFormat, CultureInfo.InvariantCulture), Conn.Target,
+                        e.Severity.ToString(), e.Kind, e.Action.ToString(), e.Count.ToString(CultureInfo.InvariantCulture), e.Detail ?? ""]);
+                break;
+            case Screen.Files:
+                name = "dnp3-files-" + stamp + ".csv";
+                rows.Add(["name", "size", "mode", "modified"]);
+                foreach (var entry in VisibleFiles())
+                    rows.Add([entry.Name, entry.Size.ToString(CultureInfo.InvariantCulture), entry.Permissions.ToDisplayString(),
+                        entry.Created.ToString(CsvTimeFormat, CultureInfo.InvariantCulture)]);
+                break;
             case Screen.Log:
                 name = "dnp3-log-" + stamp + ".csv";
                 rows.Add(["time", "level", "message"]);

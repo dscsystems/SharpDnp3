@@ -20,7 +20,7 @@ namespace SharpDnp3.Tools.Master;
 /// <summary>One outstation being polled.</summary>
 internal sealed class PolledSite : IDisposable
 {
-    public PolledSite(Site site, IDnp3Logger log)
+    public PolledSite(Site site, IDnp3Logger log, SecurityOptions security)
     {
         ArgumentNullException.ThrowIfNull(site);
 
@@ -35,6 +35,8 @@ internal sealed class PolledSite : IDisposable
 
             Session = new MasterSession(new MasterConfig
             {
+                Security = security.Policy,
+                WriteTimeout = security.WriteTimeout,
                 LocalAddr = site.Local,
                 RemoteAddr = site.Address,
                 ResponseTimeout = site.Timeout,
@@ -135,6 +137,7 @@ internal static class Runner
         Snapshot snapshot,
         IDnp3Logger log,
         string? listen,
+        SecurityOptions security,
         CancellationToken cancellationToken)
     {
         var sites = new List<PolledSite>();
@@ -142,7 +145,7 @@ internal static class Runner
         {
             foreach (var raw in cfg.Sites)
             {
-                sites.Add(new PolledSite(cfg.Resolved(raw), log));
+                sites.Add(new PolledSite(cfg.Resolved(raw), log, security));
             }
         }
         catch

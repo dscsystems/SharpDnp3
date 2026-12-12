@@ -107,6 +107,20 @@ logged. It needs TCP or TLS — a serial line or a UDP socket has one peer.
 | `-inject offline-every=DUR` | flip every point to comm-lost, and back, every DUR |
 | `-inject device-trouble` | assert the `DEVICE_TROUBLE` indication |
 
+### Security and connections
+
+Use `-events json` for JSON lines on stderr or `-events PATH` to append to a
+file. Set `-events-min` to filter by severity and `-write-timeout 5s` to
+bound stalled writes. See [security options](../../docs/security.md#command-line-tools).
+
+The outstation also supports `-idle-timeout`, `-busy-reject`, `-allow-peer`,
+`-reject-unlisted`, `-allowed-master`, `-reject-unexpected-master`, `-read-only`
+and `-flood-action`.
+
+Use `-files DIR` to serve a directory in place of the simulated files.
+`-files-read-only` refuses file writes and deletes. `-no-files` disables
+file transfers and `-no-attributes` disables group 0 attributes.
+
 ### Logging
 
 `-v` logs protocol activity per frame; `-q` logs only errors. Both go to

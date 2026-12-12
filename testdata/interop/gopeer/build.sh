@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the go-dnp3 interoperability peers into one directory:
 #   dnp3-master, dnp3-outstation   the stock binaries
+#   goprobe                       reads device attributes and files
 #   gopeer                         this directory: a master and an outstation
 #                                  built on go-dnp3's public packages that
 #                                  exercise the extended services
@@ -21,8 +22,11 @@ mkdir -p "$dst"
 # not leave a replace directive in the committed go.mod.
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp "$here/main.go" "$here/go.mod" "$work/"
-cp "$src/go.sum" "$work/"
-(cd "$work" &&
-  go mod edit -replace "github.com/dscsystems/go-dnp3=$src" &&
-  GOFLAGS=-mod=mod go build -o "$dst/gopeer" .)
+dst=$(cd "$dst" && pwd)
+for peer in gopeer goprobe; do
+  cp "$here/../$peer/main.go" "$here/../$peer/go.mod" "$work/"
+  cp "$src/go.sum" "$work/"
+  (cd "$work" &&
+    go mod edit -replace "github.com/dscsystems/go-dnp3=$src" &&
+    GOFLAGS=-mod=mod go build -o "$dst/$peer" .)
+done

@@ -159,8 +159,7 @@ public sealed partial class Model
         switch (z.Kind)
         {
             case ZoneKind.Tab:
-                SetScreen((Screen)z.N);
-                break;
+                return SetScreen((Screen)z.N);
 
             case ZoneKind.Button:
                 if (z.N < l.Buttons.Count)
@@ -216,11 +215,11 @@ public sealed partial class Model
         {
             if (e.Button == MouseButton.WheelUp)
             {
-                SetScreen((Screen)(((int)Screen + ScreenNames.Length - 1) % ScreenNames.Length));
+                return SetScreen((Screen)(((int)Screen + ScreenNames.Length - 1) % ScreenNames.Length));
             }
             else if (e.Button == MouseButton.WheelDown)
             {
-                SetScreen((Screen)(((int)Screen + 1) % ScreenNames.Length));
+                return SetScreen((Screen)(((int)Screen + 1) % ScreenNames.Length));
             }
 
             return null;
@@ -305,6 +304,11 @@ public sealed partial class Model
         }
 
         _cursor[(int)Screen] = row;
+
+        if (Screen == Screen.Files)
+        {
+            return already && button == MouseButton.Left ? FileKey("enter") : null;
+        }
 
         if (button == MouseButton.Right)
         {

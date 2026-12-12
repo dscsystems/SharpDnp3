@@ -8,8 +8,19 @@ using SharpDnp3.Stack;
 
 namespace SharpDnp3.Outstation;
 
-public sealed partial class OutstationSession
+public sealed partial class OutstationSession : ISecurityReporter
 {
+    private volatile SecurityRuntime? _reporting;
+
+    /// <summary>The active peer, or null without a policy or a unique active connection.</summary>
+    public SecurityPeer? PeerInfo => _reporting?.Peer;
+
+    /// <summary>Security counters for the current or last run, shared when using a shared dispatcher.</summary>
+    public SecurityEventStats SecurityStats => _reporting?.Stats ?? new();
+
+    /// <inheritdoc/>
+    public void ReportCyberEvent(SecurityEvent observation) => _reporting?.Report(observation);
+
     private bool CheckRequestPolicy(Association a, SecurityObservation security, Received received, Fragment fragment)
     {
         var function = fragment.Header.Func;
