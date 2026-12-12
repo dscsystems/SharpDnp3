@@ -11,7 +11,7 @@ to.
 using SharpDnp3;
 ```
 
-**Status: the API is not yet stable.** The package version is `0.9.1`. Names and
+**Status: the API is not yet stable.** The package version is `0.10.0`. Names and
 signatures may change before 1.0.
 
 ## Namespaces
