@@ -2,9 +2,9 @@
 
 The API is not stable yet: a minor version may change it. Pin a version.
 
-## Unreleased
+## 0.11.0 — 2026-12-22
 
-Brings the library to parity with go-dnp3's unreleased changes after 0.9.1.
+Brings the library to parity with go-dnp3's changes after 0.9.1.
 
 ### Added
 
@@ -53,6 +53,8 @@ Brings the library to parity with go-dnp3's unreleased changes after 0.9.1.
 - Long attribute reads are split across fragments.
 - Attribute lists of 128 entries or more can be parsed.
 - `dnp3-master` records frozen analogs and virtual terminals.
+- The tools and generator use YamlDotNet 18.1.2, clearing the NU1903
+  high severity advisory against 16.3.0.
 
 ### Migrating
 
