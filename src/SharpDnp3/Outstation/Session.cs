@@ -265,6 +265,15 @@ public sealed class OutstationConfig
 public sealed class ClockConfig
 {
     /// <summary>
+    /// Says the device's clock is set by something other than the master, such
+    /// as GPS or NTP, and is right from the start. The outstation then does not
+    /// assert NEED_TIME when it starts or restarts, and reports its timestamps
+    /// as synchronized. <see cref="SyncInterval"/> still applies, counted from
+    /// the start; leave it zero never to ask a master at all.
+    /// </summary>
+    public bool Synchronized { get; set; }
+
+    /// <summary>
     /// How long after the master sets the clock the outstation asserts
     /// NEED_TIME again. Zero never does.
     /// </summary>
@@ -339,6 +348,38 @@ public interface IRestartSupport
     /// <summary>Reports whether WARM_RESTART is supported.</summary>
     bool SupportsWarmRestart();
 }
+
+/// <summary>
+/// Implemented by an application that wants to know when a master asks for the
+/// link status, which masters use as a keep-alive. The request has been
+/// accepted and is answered whatever the application does.
+/// </summary>
+/// <remarks>It is called on the session loop, so it must not block.</remarks>
+public interface ILinkStatusObserver
+{
+    /// <summary>A link status request arrived from <paramref name="source"/>.</summary>
+    void LinkStatusRequested(ushort source);
+}
+
+/// <summary>
+/// Implemented by an application that wants to know about the requests that
+/// arrive by broadcast, which are never answered. It is called for each
+/// well-formed one before it is acted on, including one the outstation goes on
+/// to refuse, as it does every state-changing broadcast when secure
+/// authentication is on.
+/// </summary>
+/// <remarks>It is called on the session loop, so it must not block.</remarks>
+public interface IBroadcastObserver
+{
+    /// <summary>A broadcast request arrived.</summary>
+    void BroadcastReceived(Broadcast broadcast);
+}
+
+/// <summary>Describes a broadcast request.</summary>
+/// <param name="Source">The master's link address.</param>
+/// <param name="Destination">The broadcast address it used: 0xFFFF, 0xFFFE or 0xFFFD.</param>
+/// <param name="Function">The application function code.</param>
+public readonly record struct Broadcast(ushort Source, ushort Destination, FuncCode Function);
 
 /// <summary>
 /// A device-controlled internal indication: one the library cannot know for
@@ -687,6 +728,7 @@ public sealed partial class OutstationSession
         // Suppressing that would deny the master the one signal that says "my
         // event history is gone, re-poll everything".
         _deviceRestart = true;
+        ResetClock();
     }
 
     /// <summary>Makes the outstation report a restart to its masters.</summary>
@@ -701,7 +743,7 @@ public sealed partial class OutstationSession
     public void Restart()
     {
         _deviceRestart = true;
-        _synchronized = false;
+        ResetClock();
         _db.ResetEvents();
 
         foreach (var a in Attached())
@@ -897,6 +939,7 @@ public sealed partial class OutstationSession
         // are queued for whoever attaches next instead of piling up unapplied.
         SetServing(true);
         var pump = PumpUpdatesAsync(ct);
+        var freezes = RunIdleFreezesAsync(ct);
 
         try
         {
@@ -915,6 +958,7 @@ public sealed partial class OutstationSession
             try
             {
                 await pump.ConfigureAwait(false);
+                await freezes.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -1083,6 +1127,11 @@ public sealed partial class OutstationSession
 
         var a = Attach(channel, conn);
         a.Stack.Security = observation;
+        if (_appl is ILinkStatusObserver linkStatus)
+        {
+            a.Stack.LinkStatusRequested = linkStatus.LinkStatusRequested;
+        }
+
         if (observation is not null) security!.Attach(observation);
         a.Stack.Security?.Emit(new(SecurityEventKind.ConnAccepted));
         try
@@ -1557,6 +1606,12 @@ public sealed partial class OutstationSession
         a.Sel.Clear();
         a.Unsol.Reset();
         a.AwaitingConfirm = false;
+        a.PendingBodies = null;
+        a.PendingIndex = 0;
+
+        // Events selected for a response that will not now be confirmed go back
+        // in the queue, or the next confirmation would discard them unsent.
+        a.Events.Unselect();
         a.Log.Log(Dnp3LogLevel.Info, "device restarted; reporting it to this master");
     }
 
@@ -1571,8 +1626,19 @@ public sealed partial class OutstationSession
 
         var pending = a.Sink.Pending.ToArray();
         a.Sink.Clear();
-        await ConnectionIo.WriteAsync(a.Connection, pending, _cfg.WriteTimeout, cancellationToken)
-            .ConfigureAwait(false);
+        try
+        {
+            await ConnectionIo.WriteAsync(a.Connection, pending, _cfg.WriteTimeout, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (NoPeerException ex)
+        {
+            // A UDP outstation with no configured master has nowhere to send
+            // until one has been heard from. That is a datagram lost, not a
+            // connection: an unsolicited response goes unconfirmed and is
+            // retried.
+            a.Log.Log(Dnp3LogLevel.Debug, "response not sent", ("err", ex.Message));
+        }
     }
 
     private bool FrameAssemblyExpired(Association a)
@@ -1842,9 +1908,20 @@ public sealed partial class OutstationSession
             observation?.Application(SecurityEventKind.ProtoWrongDirection, r, frag.Header, SecurityAction.Ignored);
         }
 
+        if (r.Broadcast && _appl is IBroadcastObserver broadcasts)
+        {
+            broadcasts.BroadcastReceived(new Broadcast(r.Source, r.Dest, frag.Header.Func));
+        }
+
         if (frag.Header.Func is FuncCode.AuthRequest or FuncCode.AuthRequestNoAck)
         {
             OnAuthentication(a, r, frag);
+            return;
+        }
+
+        if (Sa is not null && IsAggressiveMode(frag))
+        {
+            RefuseAggressiveMode(a, r, frag);
             return;
         }
 
@@ -2055,7 +2132,7 @@ public sealed partial class OutstationSession
             case FuncCode.ImmedFreezeNR:
             case FuncCode.FreezeClear:
             case FuncCode.FreezeClearNR:
-                OnFreeze(a, frag, frag.Header.Func is FuncCode.FreezeClear or FuncCode.FreezeClearNR);
+                OnFreeze(a, r, frag, frag.Header.Func is FuncCode.FreezeClear or FuncCode.FreezeClearNR);
                 if (frag.Header.Func.NoReply() || r.Broadcast)
                 {
                     return;
@@ -2308,7 +2385,7 @@ public sealed partial class OutstationSession
                 }
 
                 if (Array.IndexOf(ResponseWriter.StaticTypes, eventType) >= 0 &&
-                    ResponseWriter.TypeCount(_db.Counts(), eventType) == 0)
+                    _db.Count(eventType) == 0)
                 {
                     // The events of a type the device has no points of: there
                     // can never be any, and an empty answer would say there are
@@ -2356,6 +2433,12 @@ public sealed partial class OutstationSession
             if (h.Group == 50 && h.Variation == 4)
             {
                 later.Add(() => ReadTimeIntervals(a, b, hdr));
+                continue;
+            }
+
+            if (h.Group == 34)
+            {
+                later.Add(() => ReadDeadbands(a, r, frag.Header, b, hdr));
                 continue;
             }
 
@@ -2465,15 +2548,14 @@ public sealed partial class OutstationSession
     /// </remarks>
     private void CheckStaticRead(Association a, Received r, AppHeader header, PointType pt, ObjectHeader h)
     {
-        var n = ResponseWriter.TypeCount(_db.Counts(), pt);
-        if (n == 0)
+        if (_db.Count(pt) == 0)
         {
             a.Iin = a.Iin.Set(Iin.ObjectUnknown);
             ReportUnknown(a, r, header, h, SecurityEventKind.AccessUnknownObject);
             return;
         }
 
-        if (NamesBeyond(h, n))
+        if (NamesMissing(pt, h))
         {
             a.Iin = a.Iin.Set(Iin.ParameterError);
             ReportUnknown(a, r, header, h, SecurityEventKind.AccessUnknownPoint);
@@ -2481,16 +2563,37 @@ public sealed partial class OutstationSession
     }
 
     /// <summary>
-    /// Reports whether a request header names a point index of
-    /// <paramref name="n"/> or more. All objects names only the points there
-    /// are, and a count without an index prefix names none in particular.
+    /// <see cref="CheckStaticRead"/> for a request that acts on points: all
+    /// objects names whatever there is, which may be nothing.
     /// </summary>
-    private static bool NamesBeyond(ObjectHeader h, int n)
+    private void CheckNamedPoints(Association a, Received r, AppHeader header, PointType pt, ObjectHeader h)
+    {
+        if (h.Range.Spec != RangeSpec.AllObjects)
+        {
+            CheckStaticRead(a, r, header, pt, h);
+        }
+    }
+
+    /// <summary>
+    /// Reports whether a request header names a point the database does not
+    /// have. All objects names only the points there are, and a count without
+    /// an index prefix names none in particular.
+    /// </summary>
+    private bool NamesMissing(PointType pt, ObjectHeader h)
     {
         var spec = h.Range.Spec;
         if (spec.IsStartStop())
         {
-            return h.Range.Stop >= (uint)n || h.Range.Start > h.Range.Stop;
+            if (h.Range.Start > h.Range.Stop || h.Range.Stop >= (uint)_db.Extent(pt))
+            {
+                return true;
+            }
+
+            // The range has a gap unless its points make one run covering it.
+            var missing = true;
+            _db.EachRun(pt, (ushort)h.Range.Start, (ushort)h.Range.Stop, (start, stop) =>
+                missing &= start != h.Range.Start || stop != h.Range.Stop);
+            return missing;
         }
 
         if (spec.IsCount() && h.Qualifier.IndexPrefix.IsIndex())
@@ -2499,7 +2602,8 @@ public sealed partial class OutstationSession
             var data = h.Data.Span;
             for (var off = 0; off + width <= data.Length; off += width)
             {
-                if (ReadPrefix(data[off..], width) >= (uint)n)
+                var index = ReadPrefix(data[off..], width);
+                if (index > 0xFFFF || !_db.Has(pt, (ushort)index))
                 {
                     return true;
                 }
@@ -2623,13 +2727,7 @@ public sealed partial class OutstationSession
 
             if (h.Group == 80 && h.Variation == 1)
             {
-                // A master clears DEVICE_RESTART by writing zero to index 7.
-                // This is the handshake that ends the restart sequence — for
-                // this master. Another that has not re-baselined keeps its own
-                // indication until it does the same.
-                a.Iin = a.Iin.Clear(Iin.DeviceRestart);
-                _deviceRestart = false;
-                a.Log.Log(Dnp3LogLevel.Debug, "device restart indication cleared by master");
+                WriteIndications(a, h);
                 continue;
             }
 
@@ -2729,6 +2827,40 @@ public sealed partial class OutstationSession
         Respond(a, r, frag.Header, []);
     }
 
+    /// <summary>The index of DEVICE_RESTART in group 80.</summary>
+    private const uint RestartIndication = 7;
+
+    /// <summary>
+    /// Applies a write of internal indications, packed one bit each. The only
+    /// write there is to make is a zero to DEVICE_RESTART, the handshake that
+    /// ends the restart sequence.
+    /// </summary>
+    private void WriteIndications(Association a, ObjectHeader h)
+    {
+        if (!h.Range.Spec.IsStartStop())
+        {
+            a.Iin = a.Iin.Set(Iin.ParameterError);
+            return;
+        }
+
+        var data = h.Data.Span;
+        var count = (uint)Math.Min(h.Range.Count, data.Length * 8L);
+        for (uint i = 0; i < count; i++)
+        {
+            if (h.Range.Start + i != RestartIndication || ((data[(int)(i / 8)] >> (int)(i % 8)) & 1) != 0)
+            {
+                a.Iin = a.Iin.Set(Iin.ParameterError);
+                continue;
+            }
+
+            // For this master. Another that has not re-baselined keeps its own
+            // indication until it does the same.
+            a.Iin = a.Iin.Clear(Iin.DeviceRestart);
+            _deviceRestart = false;
+            a.Log.Log(Dnp3LogLevel.Debug, "device restart indication cleared by master");
+        }
+    }
+
     /// <summary>Applies a group 34 analog deadband write.</summary>
     /// <remarks>
     /// A deadband is how a master tells an outstation how much a point must
@@ -2787,6 +2919,15 @@ public sealed partial class OutstationSession
                 continue;
             }
 
+            // Nothing exceeds a deadband that is not a number or is infinite,
+            // so either would silence the point, and a negative one means
+            // nothing.
+            if (!double.IsFinite(value) || value < 0)
+            {
+                a.Iin = a.Iin.Set(Iin.ParameterError);
+                continue;
+            }
+
             var index = (ushort)wide;
 
             if (!_db.TryGetAnalog(index, out _, out var cfg))
@@ -2798,6 +2939,87 @@ public sealed partial class OutstationSession
             cfg.Deadband = value;
             _db.Configure(PointType.Analog, index, cfg);
             a.Log.Log(Dnp3LogLevel.Debug, "deadband written", ("index", index), ("value", value));
+        }
+    }
+
+    /// <summary>
+    /// Answers a READ of group 34 with the analog deadbands, so a master can
+    /// read back what it wrote. Variation zero is answered with variation 3,
+    /// the floating-point form, which carries a fractional deadband without
+    /// loss.
+    /// </summary>
+    private void ReadDeadbands(Association a, Received r, AppHeader header, ResponseBuilder b, ObjectHeader h)
+    {
+        var variation = h.Variation == 0 ? (byte)3 : h.Variation;
+        if (variation > 3)
+        {
+            a.Iin = a.Iin.Set(Iin.ObjectUnknown);
+            return;
+        }
+
+        var width = variation == 1 ? 2 : 4;
+
+        void Points(ushort start, ushort stop)
+        {
+            // A header per fragment's worth of points: one header cannot be
+            // split across fragments, and a few hundred deadbands outgrow one.
+            for (var i = (int)start; i <= stop;)
+            {
+                const int RangeSize = 4; // a 16-bit start and stop
+                var fit = (b.Room - ObjectHeader.ObjectHeaderSize - RangeSize) / width;
+                if (fit < 1 && !b.IsEmpty)
+                {
+                    b.Flush();
+                    continue;
+                }
+
+                var first = i;
+                var last = Math.Min(i + Math.Max(fit, 1) - 1, stop);
+                var data = new List<byte>((last - first + 1) * width);
+                for (; i <= last; i++)
+                {
+                    _db.TryGetAnalog((ushort)i, out _, out var cfg);
+                    AppendDeadband(data, variation, cfg.Deadband);
+                }
+
+                b.Add(ResponseWriter.RangeObjectHeader(
+                    GroupVar.GV(34, variation), (ushort)first, (ushort)last, [.. data]));
+            }
+        }
+
+        if (!TryForEachPointRun(h, (start, stop) => _db.EachRun(PointType.Analog, start, stop, Points)))
+        {
+            a.Iin = a.Iin.Set(Iin.ParameterError);
+            return;
+        }
+
+        // The points that exist are reported; naming ones that do not is flagged.
+        CheckStaticRead(a, r, header, PointType.Analog, h);
+    }
+
+    /// <summary>
+    /// Encodes one group 34 value, saturating at the range of the integer
+    /// variations.
+    /// </summary>
+    private static void AppendDeadband(List<byte> dst, byte variation, double v)
+    {
+        Span<byte> buf = stackalloc byte[4];
+        switch (variation)
+        {
+            case 1:
+                BinaryPrimitives.WriteUInt16LittleEndian(
+                    buf, (ushort)Math.Round(Math.Clamp(v, 0, ushort.MaxValue), MidpointRounding.AwayFromZero));
+                dst.AddRange(buf[..2]);
+                break;
+            case 2:
+                BinaryPrimitives.WriteUInt32LittleEndian(
+                    buf, (uint)Math.Round(Math.Clamp(v, 0, uint.MaxValue), MidpointRounding.AwayFromZero));
+                dst.AddRange(buf);
+                break;
+            default:
+                BinaryPrimitives.WriteSingleLittleEndian(buf, (float)v);
+                dst.AddRange(buf);
+                break;
         }
     }
 
@@ -2919,7 +3141,7 @@ public sealed partial class OutstationSession
             }
 
             _deviceRestart = true;
-            _synchronized = false;
+            ResetClock();
             a.Iin = a.Iin.Set(Iin.DeviceRestart);
         }
 
@@ -3014,10 +3236,12 @@ public sealed partial class OutstationSession
     private void OnAssignClass(Association a, Received r, Fragment frag)
     {
         var cls = Class.None;
+        var named = false;
         foreach (var h in frag.Objects)
         {
             if (h.Group == 60)
             {
+                named = true;
                 cls = h.Variation switch
                 {
                     // Class 0 means "no events".
@@ -3034,6 +3258,13 @@ public sealed partial class OutstationSession
                 continue;
             }
 
+            // Points named before any class have none to be assigned to.
+            if (!named)
+            {
+                a.Iin = a.Iin.Set(Iin.ParameterError);
+                continue;
+            }
+
             // Only the points the header names change class. Assigning the
             // whole type regardless would move every other point too — a
             // request to put two analogs in class 1 silently reclassifying all
@@ -3044,6 +3275,10 @@ public sealed partial class OutstationSession
             {
                 // A count with no index prefix does not say which points.
                 a.Iin = a.Iin.Set(Iin.ParameterError);
+            }
+            else if (assigned != PointType.Dataset)
+            {
+                CheckNamedPoints(a, r, frag.Header, assigned, h);
             }
         }
 
@@ -3386,6 +3621,16 @@ public sealed partial class OutstationSession
         return iin;
     }
 
+    /// <summary>
+    /// Puts the clock back to how the device starts: waiting for a master to set
+    /// it, or trusted already when the device keeps its own time.
+    /// </summary>
+    private void ResetClock()
+    {
+        Interlocked.Exchange(ref _syncedAt, System.Diagnostics.Stopwatch.GetTimestamp());
+        _synchronized = _cfg.Clock.Synchronized;
+    }
+
     /// <summary>Records that a master has just set the clock.</summary>
     private void ClockSet(Association a)
     {
@@ -3511,7 +3756,7 @@ public sealed partial class OutstationSession
     /// a group 20 header freezes only those: freezing the lot regardless
     /// overwrites frozen values the master never asked to change.
     /// </remarks>
-    private void OnFreeze(Association a, Fragment frag, bool clear)
+    private void OnFreeze(Association a, Received r, Fragment frag, bool clear)
     {
         // Every counter frozen by one request shares the one moment of the
         // freeze, taken from the application's clock and only as trustworthy as
@@ -3538,6 +3783,10 @@ public sealed partial class OutstationSession
                 {
                     a.Iin = a.Iin.Set(Iin.ParameterError);
                 }
+                else
+                {
+                    CheckNamedPoints(a, r, frag.Header, PointType.Analog, h);
+                }
 
                 continue;
             }
@@ -3551,6 +3800,10 @@ public sealed partial class OutstationSession
             if (!TryForEachPointRun(h, Freeze))
             {
                 a.Iin = a.Iin.Set(Iin.ParameterError);
+            }
+            else
+            {
+                CheckNamedPoints(a, r, frag.Header, PointType.Counter, h);
             }
         }
     }

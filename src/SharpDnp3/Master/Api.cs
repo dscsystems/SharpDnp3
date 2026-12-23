@@ -21,15 +21,56 @@ public sealed partial class MasterSession
     /// </remarks>
     private async Task RunTaskAsync(MasterTask t, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var op = new Operation();
         var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        t.Op = op;
         t.Done = done;
 
+        // The session loop owns the task once it is submitted.
+        var releases = t.Abandon is not null;
         await _submit.Writer.WriteAsync(t, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await done.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Handled below.
+        }
 
-        using var registration = cancellationToken.Register(
-            static state => ((TaskCompletionSource<bool>)state!).TrySetCanceled(), done);
+        // Cancel before returning: the session then discards what is unsent,
+        // sends no further step, and leaves the caller's results and buffers
+        // alone.
+        var (sent, settled) = op.Cancel();
+        if (settled || (done.Task.IsCompleted && done.Task.Exception?.InnerException is not AbandonedRequestException))
+        {
+            // It finished before the cancellation could take hold.
+            await done.Task.ConfigureAwait(false);
+            return;
+        }
 
-        await done.Task.ConfigureAwait(false);
+        // A request that holds something open on the outstation is given one
+        // response timeout to let go of it.
+        if (sent && releases && !done.Task.IsCompleted)
+        {
+            try
+            {
+                await done.Task.WaitAsync(_cfg.ResponseTimeout, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is Dnp3Exception or TimeoutException)
+            {
+                _log.Log(Dnp3LogLevel.Debug, "cancelled request released", ("err", ex.Message));
+            }
+        }
+
+        // Observed, so that a late failure is not reported as unhandled.
+        _ = done.Task.ContinueWith(
+            static task => _ = task.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        throw new OperationCanceledException(cancellationToken);
     }
 
     /// <summary>Reads the given classes once and waits for the response.</summary>
@@ -78,6 +119,18 @@ public sealed partial class MasterSession
 
         return RunTaskAsync(MasterTasks.RangeScan(group, variation, start, stop), cancellationToken);
     }
+
+    /// <summary>
+    /// Reads every object of one group and variation, with the all-objects
+    /// qualifier (0x06). Pass variation zero for the outstation's default.
+    /// </summary>
+    /// <remarks>
+    /// Unlike <see cref="ScanRangeAsync"/> it needs no knowledge of how many
+    /// points the outstation has, which is what a master discovering a device
+    /// wants.
+    /// </remarks>
+    public Task ScanAllAsync(byte group, byte variation = 0, CancellationToken cancellationToken = default) =>
+        RunTaskAsync(MasterTasks.ScanAll(group, variation), cancellationToken);
 
     /// <summary>Schedules a recurring class poll.</summary>
     /// <remarks>

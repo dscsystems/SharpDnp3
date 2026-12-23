@@ -1072,7 +1072,7 @@ budget, function authorisation (`Authorize`), and the security statistics (g121)
 and threshold events (g122). A g120 object under an ordinary function code is
 challenged like any critical request.
 
-Not implemented: aggressive mode, authenticated unsolicited traffic, remote user
+Not implemented: aggressive mode (refused with error 4), authenticated unsolicited traffic, remote user
 and update-key management, other MAC algorithms. This is **not** a certified SAv5
 profile and TLS does not stand in for it, or it for TLS.
 

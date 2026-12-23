@@ -151,6 +151,9 @@ internal sealed class Selection
 
     public byte Seq;
 
+    /// <summary>The master that selected, which alone may operate.</summary>
+    public ushort Source;
+
     public DateTimeOffset Expires;
 
     /// <summary>Discards the selection.</summary>
@@ -245,7 +248,11 @@ public sealed partial class OutstationSession
         var selectStatus = CommandStatus.Success;
         if (opType == OperateType.Selected)
         {
-            selectStatus = a.Sel.Matches(objectsRaw.Span, frag.Header.Control.Seq, now);
+            // Another master's selection on a shared connection is not this
+            // one's to operate, nor to consume.
+            var others = a.Sel.Active && a.Sel.Source != r.Source;
+            selectStatus = others ? CommandStatus.NoSelect
+                : a.Sel.Matches(objectsRaw.Span, frag.Header.Control.Seq, now);
             if (!selectStatus.OK() && a.Stack.Security is { } security)
             {
                 var kind = !a.Sel.Active ? SecurityEventKind.CmdOperateWithoutSelect
@@ -257,7 +264,10 @@ public sealed partial class OutstationSession
 
             // The selection is consumed either way: a failed operate must not
             // leave a reservation an operator could stumble into later.
-            a.Sel.Clear();
+            if (!others)
+            {
+                a.Sel.Clear();
+            }
         }
 
         var (body, outcomes) = ExecuteCommands(a, frag, opType, selectStatus);
@@ -302,6 +312,7 @@ public sealed partial class OutstationSession
             a.Sel.Active = true;
             a.Sel.Objects = objectsRaw.ToArray();
             a.Sel.Seq = frag.Header.Control.Seq;
+            a.Sel.Source = r.Source;
             a.Sel.Expires = now + _cfg.SelectTimeout;
         }
         else
@@ -510,8 +521,7 @@ public sealed partial class OutstationSession
             return op.HasOutput(pt, index);
         }
 
-        var n = ResponseWriter.TypeCount(_db.Counts(), pt);
-        return n == 0 || index < n;
+        return _db.Count(pt) == 0 || _db.Has(pt, index);
     }
 
     /// <summary>Records an operated control as a group 13 or 43 event.</summary>

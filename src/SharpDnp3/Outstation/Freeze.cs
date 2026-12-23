@@ -40,14 +40,17 @@ public sealed partial class OutstationSession
     /// headers freezes every counter, as an immediate freeze does.
     /// </para>
     /// <para>
-    /// A time already past is refused with PARAMETER_ERROR when nothing repeats,
-    /// since there is no moment left to freeze at; with an interval it is moved
-    /// on to the next multiple that has not passed.
+    /// A time of zero with no interval asks for the freeze at once, and it is
+    /// performed before the response is sent. Any other time already past is
+    /// refused with PARAMETER_ERROR when nothing repeats, since there is no
+    /// moment left to freeze at; with an interval it is moved on to the next
+    /// multiple that has not passed.
     /// </para>
     /// </remarks>
     private void OnFreezeAtTime(Association a, Fragment frag)
     {
         var haveTime = false;
+        var immediate = false;
         var first = default(DateTimeOffset);
         var interval = TimeSpan.Zero;
         List<(ushort, ushort)> ranges = [];
@@ -70,6 +73,7 @@ public sealed partial class OutstationSession
                 var ms = d[6] | ((uint)d[7] << 8) | ((uint)d[8] << 16) | ((uint)d[9] << 24);
                 interval = TimeSpan.FromMilliseconds(ms);
                 haveTime = true;
+                immediate = ms == 0 && d[..CommandObjects.Time48Size].IndexOfAnyExcept((byte)0) < 0;
             }
             else if (h.Group == 30)
             {
@@ -109,6 +113,12 @@ public sealed partial class OutstationSession
         }
 
         var now = _appl.Now();
+        if (immediate)
+        {
+            FreezeNow(new FreezeSchedule { Next = now, Ranges = ranges, AnalogRanges = analogRanges });
+            return;
+        }
+
         var next = first;
         if (next < now)
         {
@@ -175,25 +185,7 @@ public sealed partial class OutstationSession
                     continue;
                 }
 
-                // The frozen values carry the moment they were scheduled for,
-                // which is what a master that asked for a freeze at 12:00:00
-                // means by the time of the frozen value, however late the tick
-                // that ran it.
-                var at = _synchronized ? Timestamp.Now(f.Next) : Timestamp.Unsynchronized(f.Next);
-                foreach (var (start, stop) in f.Ranges)
-                {
-                    _db.FreezeCounters(start, stop, at);
-                }
-
-                foreach (var (start, stop) in f.AnalogRanges)
-                {
-                    _db.FreezeAnalogs(start, stop, at, false);
-                }
-
-                lock (_gate)
-                {
-                    _stats.ScheduledFreezes++;
-                }
+                FreezeNow(f);
 
                 if (f.Interval <= TimeSpan.Zero)
                 {
@@ -204,6 +196,60 @@ public sealed partial class OutstationSession
                 var periods = (long)((now - f.Next) / f.Interval) + 1;
                 f.Next += periods * f.Interval;
             }
+        }
+    }
+
+    /// <summary>Performs one scheduled freeze.</summary>
+    private void FreezeNow(FreezeSchedule f)
+    {
+        // The frozen values carry the moment they were scheduled for, which is
+        // what a master that asked for a freeze at 12:00:00 means by the time
+        // of the frozen value, however late the tick that ran it.
+        var at = _synchronized ? Timestamp.Now(f.Next) : Timestamp.Unsynchronized(f.Next);
+        foreach (var (start, stop) in f.Ranges)
+        {
+            _db.FreezeCounters(start, stop, at);
+        }
+
+        foreach (var (start, stop) in f.AnalogRanges)
+        {
+            _db.FreezeAnalogs(start, stop, at, false);
+        }
+
+        lock (_gate)
+        {
+            _stats.ScheduledFreezes++;
+        }
+    }
+
+    /// <summary>
+    /// Keeps the freeze schedule running while no master is connected.
+    /// </summary>
+    /// <remarks>
+    /// A device's freeze schedule is its own, not the master's: a freeze that
+    /// falls due while the link is down must still happen at its time, or the
+    /// frozen value would be the counter's value at the next reconnection
+    /// instead. While a master is connected its own tick does this.
+    /// </remarks>
+    private async Task RunIdleFreezesAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(50));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (Attached().Length == 0)
+                {
+                    using (_db.EnterScope())
+                    {
+                        RunFreezes(_appl.Now());
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutting down.
         }
     }
 }

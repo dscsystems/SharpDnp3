@@ -226,6 +226,7 @@ public sealed partial class MemoryFileHandler : IFileHandler
                 return FileStatus.InvalidMode;
             }
 
+            var created = existing is null;
             var entry = existing ?? new Entry
             {
                 Name = path,
@@ -236,7 +237,7 @@ public sealed partial class MemoryFileHandler : IFileHandler
             _files[path] = entry;
 
             var initial = mode == FileOpenMode.Append ? entry.Data : [];
-            stream = new EntryStream(this, entry, initial);
+            stream = new EntryStream(this, entry, initial, created);
             return FileStatus.Success;
         }
     }
@@ -285,13 +286,16 @@ public sealed partial class MemoryFileHandler : IFileHandler
     /// transfer leave the previous content alone: a master that gives up half
     /// way has not replaced the file.
     /// </remarks>
-    private sealed class EntryStream : MemoryStream
+    private sealed class EntryStream : MemoryStream, IFileAborter
     {
         private readonly MemoryFileHandler _owner;
         private readonly Entry _entry;
+        private readonly bool _created;
+        private bool _aborted;
 
-        public EntryStream(MemoryFileHandler owner, Entry entry, byte[] initial)
+        public EntryStream(MemoryFileHandler owner, Entry entry, byte[] initial, bool created)
         {
+            _created = created;
             _owner = owner;
             _entry = entry;
             if (initial.Length > 0)
@@ -322,9 +326,23 @@ public sealed partial class MemoryFileHandler : IFileHandler
             }
         }
 
+        public void Abort()
+        {
+            _aborted = true;
+            if (_created)
+            {
+                lock (_owner._gate)
+                {
+                    _owner._files.Remove(_entry.Name);
+                }
+            }
+
+            Dispose();
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
+            if (disposing && !_aborted)
             {
                 lock (_owner._gate)
                 {

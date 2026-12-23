@@ -52,6 +52,10 @@ observations while normal protocol processing continues.
 | `TlsServerChannel.HandshakeTimeout` | Bounds an accepted peer's TLS handshake. |
 | `Dnp3TlsConfig.VerifyPeer` | Applies an application check after the existing certificate verification. A false return refuses the peer. |
 
+A `UdpChannel` with no configured peer and `PinPeer` off sends each reply to the
+latest sender admitted by the security policy. UDP sources can be forged: set
+`RemoteAddr` or `PinPeer` where the master is fixed.
+
 The session timeouts above are disabled at zero. Policy-based IP admission
 runs before TCP and TLS connections enter a session and before TLS authentication.
 For UDP it runs before a datagram can establish the peer. Link-address

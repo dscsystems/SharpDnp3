@@ -73,10 +73,19 @@ internal sealed class Transfer : IDisposable
     /// </remarks>
     public int PeekedByte { get; set; } = -1;
 
+    /// <summary>Says that a write arrived whole and is to be kept.</summary>
+    public bool Complete { get; set; }
+
     /// <inheritdoc/>
     public void Dispose()
     {
         Reader?.Dispose();
+        if (Writer is IFileAborter aborter && !Complete)
+        {
+            aborter.Abort();
+            return;
+        }
+
         Writer?.Dispose();
     }
 }
@@ -565,6 +574,7 @@ public sealed partial class OutstationSession
         var closeFailed = false;
         try
         {
+            _file.Complete = !incomplete;
             CloseFile();
         }
         catch (IOException ex)
@@ -740,9 +750,11 @@ public sealed partial class OutstationSession
             return;
         }
 
-        // The name reported is the handler's, not the path that was asked for:
-        // a descriptor names the file the way a directory listing does, and the
-        // master already knows what it requested.
+        // The answer carries the name of the request, not the handler's: IEEE
+        // 1815-2012 4.4.18 fills in the filename offset, file name size, request
+        // ID and file name octets "with the same data as in the request". A
+        // directory listing names its entries by their base names (5.3.6).
+        info = info with { Name = req.Name };
         var obj = new List<byte>(FileObjects.FileDescriptorSize + 32);
         FileObjects.AppendDescriptor(obj, FileDescriptor.For(info, req.RequestId));
         RespondFile(a, r, frag.Header, 7, obj);

@@ -121,6 +121,52 @@ internal sealed class MasterTask
     /// </summary>
     public TaskCompletionSource<bool>? Done { get; set; }
 
+    /// <summary>
+    /// The caller's request the task belongs to, shared along a chain. Null for
+    /// work nobody can cancel.
+    /// </summary>
+    public Operation? Op { get; set; }
+
+    /// <summary>
+    /// Returns the task that lets go of what a cancelled request holds open on
+    /// the outstation, or null.
+    /// </summary>
+    public Func<MasterTask?>? Abandon { get; set; }
+
+    /// <summary>
+    /// Marks a task whose response callbacks run even after cancellation; they
+    /// must not touch anything the caller owns.
+    /// </summary>
+    public bool Bookkeeping { get; set; }
+
+    /// <summary>Runs <paramref name="action"/> unless the request was cancelled, and says whether it ran.</summary>
+    public bool WhileWanted(Action action)
+    {
+        if (Op is null)
+        {
+            action();
+            return true;
+        }
+
+        return Op.WhileWanted(action);
+    }
+
+    /// <summary>
+    /// Runs a callback that reads a response. A bookkeeping task runs it even
+    /// after cancellation, because the session still has to know what the
+    /// outstation is holding open.
+    /// </summary>
+    public void OnResponse(Action action)
+    {
+        if (!Bookkeeping || Op is null)
+        {
+            WhileWanted(action);
+            return;
+        }
+
+        Op.Locked(action);
+    }
+
     /// <summary>The sequence the task was pushed in, used as a tiebreaker.</summary>
     public ulong Order { get; set; }
 
@@ -374,14 +420,30 @@ internal static class MasterTasks
     public static MasterTask CommandTask(
         FuncCode fc,
         IReadOnlyList<Command> cmds,
-        CommandResult result) => new()
+        CommandResult result)
+    {
+        var echo = new List<CommandEcho>();
+        return new MasterTask
         {
             Name = "command-" + fc.ToDisplayString(),
             FuncCode = fc,
             Priority = TaskPriority.Command,
             Build = b => CommandCodec.BuildCommands(b, cmds),
-            OnFragment = frag => CommandCodec.ParseCommandStatuses(frag, result.Statuses),
+            OnFragment = frag =>
+            {
+                echo.AddRange(CommandCodec.ParseCommandEcho(frag));
+                result.Check(echo);
+            },
         };
+    }
+
+    public static MasterTask ScanAll(byte group, byte variation) => new()
+    {
+        Name = "scan-all",
+        FuncCode = FuncCode.Read,
+        Priority = TaskPriority.Poll,
+        Build = b => Add(b, FragmentFactory.ReadAllObjects(group, variation)),
+    };
 
     /// <summary>
     /// Asks the outstation to freeze every counter at a time, and again every

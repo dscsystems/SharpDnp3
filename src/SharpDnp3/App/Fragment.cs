@@ -81,6 +81,15 @@ internal static class FragmentParser
             var objectCarriesData = header.Func is FuncCode.FreezeAtTime or FuncCode.FreezeAtTimeNR
                 ? buf.Span[off] == 50
                 : carriesData;
+
+            // An aggressive mode request opens with a g120v3 naming the user and
+            // the sequence number, whatever its function: a read or a restart
+            // sent that way carries this one object's data too.
+            if (off == n && buf.Length - off >= 2 && buf.Span[off] == 120 && buf.Span[off + 1] == 3)
+            {
+                objectCarriesData = true;
+            }
+
             var objStatus = ObjectHeaderCodec.ParseObjectHeader(
                 sizer, buf[off..], off, objectCarriesData, out var oh, out var used);
 

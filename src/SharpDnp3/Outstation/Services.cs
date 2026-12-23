@@ -212,8 +212,20 @@ public sealed partial class OutstationSession
     private void ReadTimeIntervals(Association a, ResponseBuilder b, ObjectHeader h)
     {
         var count = _db.Counts().TimeAndInterval;
+        var named = h.Range.Spec != RangeSpec.AllObjects;
+        if (named && count == 0)
+        {
+            a.Iin = a.Iin.Set(Iin.ObjectUnknown);
+            return;
+        }
+
         if (!TryForEachPointRun(h, (start, stop) =>
         {
+            if (named && stop >= count)
+            {
+                a.Iin = a.Iin.Set(Iin.ParameterError);
+            }
+
             for (var i = (int)start; i <= stop && i < count; i++)
             {
                 _db.TryGetTimeAndInterval((ushort)i, out var v);
@@ -252,19 +264,29 @@ public sealed partial class OutstationSession
 
     private void ReadTerminals(Association a, ResponseBuilder b, ObjectHeader h)
     {
-        var count = _db.Counts().VirtualTerminal;
+        var count = _db.Extent(PointType.VirtualTerminal);
         if (!TryForEachPointRun(h, (start, stop) =>
         {
             for (var i = (int)start; i <= stop && i < count; i++)
             {
-                _db.TryGetVirtualTerminal((ushort)i, out var v);
-                if (v.Length > 0)
+                if (_db.TryGetVirtualTerminal((ushort)i, out var v) && v.Length > 0)
                 {
                     b.Add(ResponseWriter.RangeObjectHeader(
                         GroupVar.GV(112, (byte)v.Length), (ushort)i, (ushort)i, v));
                 }
             }
         }))
+        {
+            a.Iin = a.Iin.Set(Iin.ParameterError);
+            return;
+        }
+
+        // Terminal reads are not one of the static types the caller checks.
+        if (_db.Count(PointType.VirtualTerminal) == 0)
+        {
+            a.Iin = a.Iin.Set(Iin.ObjectUnknown);
+        }
+        else if (NamesMissing(PointType.VirtualTerminal, h))
         {
             a.Iin = a.Iin.Set(Iin.ParameterError);
         }
@@ -278,10 +300,9 @@ public sealed partial class OutstationSession
             return;
         }
 
-        var terminals = _db.Counts().VirtualTerminal;
         var ok = EachIndexedValue(h, h.Variation, (index, data) =>
         {
-            if (index >= (uint)terminals || !write((ushort)index, data.ToArray()))
+            if (index > 0xFFFF || !_db.Has(PointType.VirtualTerminal, (ushort)index) || !write((ushort)index, data.ToArray()))
             {
                 a.Iin = a.Iin.Set(Iin.ParameterError);
             }

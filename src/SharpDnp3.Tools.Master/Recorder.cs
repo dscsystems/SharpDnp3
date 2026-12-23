@@ -148,7 +148,10 @@ public sealed class Recorder : IDisposable
             (BoolText(u.BinaryOutput.Value), u.BinaryOutput.Flags, u.BinaryOutput.Time),
         PointType.AnalogOutputStatus =>
             (FormatFloat(u.AnalogOutput.Value), u.AnalogOutput.Flags, u.AnalogOutput.Time),
-        PointType.OctetString => (Printable(u.OctetString), Flags.Online, default),
+        PointType.FrozenAnalog =>
+            (FormatFloat(u.FrozenAnalog.Value), u.FrozenAnalog.Flags, u.FrozenAnalog.Time),
+        PointType.OctetString or PointType.VirtualTerminal =>
+            (Printable(u.OctetString), Flags.Online, default),
         _ => ("", Flags.None, default),
     };
 

@@ -124,6 +124,44 @@ public interface IDatasetHandler
 }
 
 /// <summary>
+/// Receives group 50 variation 4 objects: the indexed time-and-interval values
+/// an outstation reports for its schedules.
+/// </summary>
+public interface ITimeAndIntervalHandler
+{
+    /// <summary>Receives time-and-interval values.</summary>
+    void HandleTimeAndInterval(HeaderInfo info, IReadOnlyList<Indexed<TimeAndInterval>> values);
+}
+
+/// <summary>
+/// Receives group 34 objects, the analog input deadbands. The three variations
+/// carry a 16-bit, a 32-bit and a floating-point value; all are delivered as a
+/// <see cref="double"/>, which holds each of them exactly.
+/// </summary>
+public interface IDeadbandHandler
+{
+    /// <summary>Receives deadbands.</summary>
+    void HandleDeadband(HeaderInfo info, IReadOnlyList<Indexed<double>> values);
+}
+
+/// <summary>
+/// One group 121 or group 122 object: a secure authentication statistic and the
+/// association it counts for.
+/// </summary>
+/// <param name="Flags">The quality flags.</param>
+/// <param name="Association">The master-outstation association.</param>
+/// <param name="Value">The count.</param>
+/// <param name="Time">Set only for group 122 variation 2.</param>
+public readonly record struct SecurityStatistic(Flags Flags, ushort Association, uint Value, Timestamp Time);
+
+/// <summary>Receives group 121 (static) and group 122 (event) security statistics.</summary>
+public interface ISecurityStatisticHandler
+{
+    /// <summary>Receives security statistics.</summary>
+    void HandleSecurityStatistic(HeaderInfo info, IReadOnlyList<Indexed<SecurityStatistic>> values);
+}
+
+/// <summary>
 /// Distinguishes frozen analog inputs from running analogs. Handlers without
 /// this interface receive both through <see cref="IMasterHandler.HandleAnalog"/>.
 /// </summary>

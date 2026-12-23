@@ -220,6 +220,14 @@ public sealed partial class OutstationSession
             return;
         }
 
+        // Nor while the link layer is still sending the last fragment, which
+        // with confirmed frames takes until the master has acknowledged them
+        // all.
+        if (a.Stack.Busy)
+        {
+            return;
+        }
+
         // A retry repeats the fragment the master did not confirm, exactly as
         // it went out the first time. Building a fresh one from whatever is
         // queued now would put events the master has never seen behind the

@@ -96,6 +96,8 @@ public sealed partial class MasterSession
             Priority = TaskPriority.Startup,
             Startup = next.Startup,
             Origin = next,
+            Op = next.Op,
+            Abandon = next.Abandon,
         };
         change.Build = b =>
         {
@@ -172,6 +174,8 @@ public sealed partial class MasterSession
             Priority = TaskPriority.Startup,
             Startup = next.Startup,
             Origin = next,
+            Op = next.Op,
+            Abandon = next.Abandon,
         };
         request.Build = b =>
         {
@@ -267,11 +271,19 @@ public sealed partial class MasterSession
         }
 
         if (!SecurityReady() || c.Algorithm != 4 || c.Reason != 1 || (c.User != 0 && c.User != cfg.User) ||
-            c.Data.Length != 32)
+            c.Data.Length < 4) // the outstation chooses; four is the minimum (A.45.1)
         {
             _stack?.Security?.Application(SecurityEventKind.AuthMasterChallengeFailed, r, f.Header, SecurityAction.Rejected);
             _inflight = null;
             CompleteTask(t, new AuthenticationException());
+            return;
+        }
+
+        if (t.Op is { IsCancelled: true })
+        {
+            // Without the reply the outstation does not carry the request out.
+            _inflight = null;
+            CompleteTask(t, new AbandonedRequestException());
             return;
         }
 

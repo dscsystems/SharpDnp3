@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Ricardo Olsen / DSC Systems
 // Licensed under the GNU General Public License v3.0 or later.
 
+using System.Buffers.Binary;
 using SharpDnp3.App;
 using SharpDnp3.Objects;
 
@@ -85,8 +86,17 @@ internal static class Dispatcher
             return;
         }
 
-        if (!ObjectRegistry.TryLookup(gv, out var d) || d.Measurement == PointType.Unknown)
+        if (!ObjectRegistry.TryLookup(gv, out var d))
         {
+            return;
+        }
+
+        if (d.Measurement == PointType.Unknown)
+        {
+            // Objects that are not measurements still carry data a master may
+            // have asked for. Each goes to an optional handler, so one that does
+            // not care is not made to implement it.
+            DispatchNonMeasurement(handler, h, d, new HeaderInfo { GV = gv, Kind = d.Kind });
             return;
         }
 
@@ -203,6 +213,61 @@ internal static class Dispatcher
         }
 
         return output;
+    }
+
+    /// <summary>
+    /// Delivers the objects whose descriptor has no measurement type:
+    /// time-and-interval (g50v4), analog deadbands (g34) and security statistics
+    /// (g121, g122). Anything else of that kind is dropped.
+    /// </summary>
+    private static void DispatchNonMeasurement(
+        IMasterHandler handler, ObjectHeader h, Descriptor d, HeaderInfo info)
+    {
+        if (!d.TrySizeOctets(out var size) || size == 0)
+        {
+            return;
+        }
+
+        var prefixLen = h.Qualifier.IndexPrefix.IsIndex() ? h.Qualifier.IndexPrefix.Octets() : 0;
+
+        if (h.Group == 50 && h.Variation == 4 && handler is ITimeAndIntervalHandler times)
+        {
+            var values = DecodeRun<TimeAndInterval>(h, size, prefixLen, default, (b, _) => new TimeAndInterval(
+                CommandObjects.ParseTime48(b),
+                BinaryPrimitives.ReadUInt32LittleEndian(b[6..]),
+                b[10]));
+            if (values.Count > 0)
+            {
+                times.HandleTimeAndInterval(info, values);
+            }
+        }
+        else if (h.Group == 34 && handler is IDeadbandHandler deadbands)
+        {
+            var variation = h.Variation;
+            var values = DecodeRun<double>(h, size, prefixLen, default, (b, _) => variation switch
+            {
+                1 => BinaryPrimitives.ReadUInt16LittleEndian(b),
+                2 => BinaryPrimitives.ReadUInt32LittleEndian(b),
+                _ => BinaryPrimitives.ReadSingleLittleEndian(b),
+            });
+            if (values.Count > 0)
+            {
+                deadbands.HandleDeadband(info, values);
+            }
+        }
+        else if (h.Group is 121 or 122 && handler is ISecurityStatisticHandler statistics)
+        {
+            var withTime = h.Group == 122 && h.Variation == 2;
+            var values = DecodeRun<SecurityStatistic>(h, size, prefixLen, default, (b, _) => new SecurityStatistic(
+                (Flags)b[0],
+                BinaryPrimitives.ReadUInt16LittleEndian(b[1..]),
+                BinaryPrimitives.ReadUInt32LittleEndian(b[3..]),
+                withTime ? CommandObjects.ParseTime48(b[7..]) : default));
+            if (values.Count > 0)
+            {
+                statistics.HandleSecurityStatistic(info, values);
+            }
+        }
     }
 
     /// <summary>

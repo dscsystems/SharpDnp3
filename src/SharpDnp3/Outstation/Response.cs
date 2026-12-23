@@ -37,6 +37,9 @@ internal sealed class ResponseBuilder
     /// </summary>
     public int Room => _max - AppConstants.ResponseHeaderSize - _cur.Count;
 
+    /// <summary>Whether the current fragment holds nothing yet.</summary>
+    public bool IsEmpty => _cur.Count == 0;
+
     /// <summary>The fragment size cap, response header included.</summary>
     public int Max => _max;
 
@@ -114,29 +117,21 @@ internal sealed class ResponseWriter
         ushort start,
         ushort stop)
     {
-        var counts = _db.Counts();
-        var limit = TypeCount(counts, pt);
-        if (limit == 0)
+        _db.EachRun(pt, start, stop, (first, last) =>
         {
-            return;
-        }
+            if (pt == PointType.OctetString)
+            {
+                BuildOctetStrings(b, first, last);
+                return;
+            }
 
-        if (pt == PointType.OctetString)
-        {
-            BuildOctetStrings(b, start, Math.Min(stop, (ushort)(limit - 1)));
-            return;
-        }
+            BuildStaticPoints(b, pt, variation, first, last);
+        });
+    }
 
-        if (stop >= limit)
-        {
-            stop = (ushort)(limit - 1);
-        }
-
-        if (start > stop)
-        {
-            return;
-        }
-
+    /// <summary><see cref="BuildStaticRange"/> for points that all exist.</summary>
+    private void BuildStaticPoints(ResponseBuilder b, PointType pt, byte variation, ushort start, ushort stop)
+    {
         // Each point is reported in the variation TryReportVariation picks for
         // it, which can differ from one point to the next. An object header
         // carries exactly one variation, so points that disagree cannot share

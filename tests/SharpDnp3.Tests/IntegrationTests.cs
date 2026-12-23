@@ -13,7 +13,7 @@ using SharpDnp3.Outstation;
 namespace SharpDnp3.Tests;
 
 /// <summary>Collects everything a master reports, for assertions.</summary>
-internal class RecordingHandler : NopHandler
+internal class RecordingHandler : NopHandler, IDeadbandHandler
 {
     private readonly Lock _gate = new();
 
@@ -28,6 +28,19 @@ internal class RecordingHandler : NopHandler
     public Dictionary<uint, byte[]> OctetStrings { get; } = [];
 
     public List<(uint Index, Binary Value)> BinaryEvents { get; } = [];
+
+    public Dictionary<uint, double> Deadbands { get; } = [];
+
+    public void HandleDeadband(HeaderInfo info, IReadOnlyList<Indexed<double>> values)
+    {
+        lock (_gate)
+        {
+            foreach (var v in values)
+            {
+                Deadbands[v.Index] = v.Value;
+            }
+        }
+    }
 
     public int Fragments { get; private set; }
 

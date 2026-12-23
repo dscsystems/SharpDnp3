@@ -162,6 +162,47 @@ public sealed partial class OutstationSession
         return false;
     }
 
+    /// <summary>
+    /// Reports whether a request tries to authenticate itself in aggressive
+    /// mode: it opens with a g120v3 and closes with a g120v9 holding the MAC.
+    /// Either object alone is a broken attempt at the same thing, and is no more
+    /// fit to be challenged and executed.
+    /// </summary>
+    private static bool IsAggressiveMode(Fragment frag) =>
+        frag.Objects.Any(h => h.Group == 120 && h.Variation is 3 or 9);
+
+    /// <summary>
+    /// Discards an aggressive mode request and tells the master that the mode is
+    /// not supported, as IEEE 1815-2012 Table 7-8 has a station with aggressive
+    /// mode disabled do. Challenging it instead would execute the request and
+    /// still report its g120 objects as unknown, and a master that took that for
+    /// a refusal and tried again would operate the point twice.
+    /// </summary>
+    /// <remarks>
+    /// A challenge already outstanding is left alone: the request is discarded,
+    /// so it changes nothing.
+    /// </remarks>
+    private void RefuseAggressiveMode(Association a, Received r, Fragment frag)
+    {
+        CountSecurity(0);
+        CountSecurity(9);
+        a.Stack.Security?.Application(
+            SecurityEventKind.ProtoSecureAuthUnsupported, r, frag.Header, SecurityAction.Rejected,
+            detail: "aggressive mode is not supported");
+        if (r.Broadcast)
+        {
+            return;
+        }
+
+        ushort user = 0;
+        if (frag.Objects[0] is { Group: 120, Variation: 3, Data.Length: >= 6 } h)
+        {
+            user = BinaryPrimitives.ReadUInt16LittleEndian(h.Data.Span[4..]);
+        }
+
+        AuthenticationError(a, r, frag.Header.Control.Seq, user, 4);
+    }
+
     private byte[]? SendAuthentication(Association a, Received r, byte seq, ObjectHeader h)
     {
         if (r.Broadcast)
@@ -182,6 +223,15 @@ public sealed partial class OutstationSession
 
         CountSecurity(5);
         var bytes = data.ToArray();
+
+        // Dropped, as if lost, while the link layer is still sending: the master
+        // asks again, where an error would end the connection.
+        if (a.Stack.Busy)
+        {
+            a.Log.Log(Dnp3LogLevel.Debug, "authentication response dropped: the link is busy");
+            return bytes;
+        }
+
         try
         {
             a.Stack.SendTo(a.Sink, r.Source, bytes);

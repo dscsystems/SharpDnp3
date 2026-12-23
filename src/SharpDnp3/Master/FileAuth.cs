@@ -37,6 +37,7 @@ public sealed partial class MasterSession
             Name = "file-authenticate",
             FuncCode = FuncCode.AuthenticateFile,
             Priority = TaskPriority.Command,
+            Abandon = () => ReleaseTransfer(t),
             Build = b =>
             {
                 if (credentials.User.Length + credentials.Password.Length >

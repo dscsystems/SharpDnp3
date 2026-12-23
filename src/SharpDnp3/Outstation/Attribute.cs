@@ -86,7 +86,7 @@ public sealed partial class OutstationSession
     /// </remarks>
     private static List<DeviceAttribute> DerivedAttributes(OutstationConfig cfg)
     {
-        var db = cfg.Database;
+        var db = cfg.Database.Resolved();
 
         (byte Variation, int Count)[] counts =
         [
@@ -198,7 +198,8 @@ public sealed partial class OutstationSession
             return;
         }
 
-        var body = new List<byte>(attrs.Count * 16);
+        // A set of long attributes runs past one fragment.
+        var body = new ResponseBuilder(_cfg.MaxTxFragment, new Context());
         foreach (var attr in attrs)
         {
             var value = new List<byte>(16);
@@ -218,7 +219,7 @@ public sealed partial class OutstationSession
                 continue;
             }
 
-            ObjectHeaderCodec.AppendObjectHeader(body, new ObjectHeader
+            body.Add(new ObjectHeader
             {
                 Group = 0,
                 Variation = attr.Variation,
@@ -239,7 +240,7 @@ public sealed partial class OutstationSession
             _stats.AttributesRead++;
         }
 
-        Respond(a, r, frag.Header, body.ToArray());
+        SendFragments(a, r, frag.Header, body.Done(), false);
     }
 
     /// <summary>Returns the group 0 header a request carries, if any.</summary>

@@ -280,6 +280,9 @@ internal static class ObjectHeaderCodec
         return AppParseStatus.Ok;
     }
 
+    /// <summary>The attribute data type of a list too long for a one-octet length.</summary>
+    private const byte ExtendedAttributeList = 255;
+
     /// <summary>
     /// Advances over <paramref name="count"/> device attributes, each of which
     /// is a one-octet data type, a one-octet length, and that many octets of
@@ -301,7 +304,14 @@ internal static class ObjectHeaderCodec
                 return AppParseStatus.Truncated;
             }
 
-            var size = buf[off + 1];
+            int size = buf[off + 1];
+
+            // An extended attribute list counts the octets past 256.
+            if (buf[off] == ExtendedAttributeList)
+            {
+                size += 256;
+            }
+
             if (off + header + size > buf.Length)
             {
                 return AppParseStatus.Truncated;

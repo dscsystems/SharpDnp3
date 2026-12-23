@@ -74,10 +74,7 @@ public sealed partial class MasterSession
         TimeSpan interval = default,
         CancellationToken cancellationToken = default)
     {
-        if (interval < TimeSpan.Zero || interval.TotalMilliseconds > uint.MaxValue)
-        {
-            throw new BadConfigException($"master: dnp3: invalid configuration: freeze interval {interval}");
-        }
+        CheckFreezeInterval(interval);
 
         return RunCheckedAsync("freeze at time", MasterTasks.FreezeAtTime(at, interval), cancellationToken);
     }

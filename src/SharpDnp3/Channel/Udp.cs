@@ -32,12 +32,20 @@ public sealed class UdpConfig
     public string LocalAddr { get; set; } = "";
 
     /// <summary>
-    /// Where to send. Empty means reply to whoever writes first, which is what
-    /// an outstation normally wants.
+    /// Where to send. Empty means reply to wherever the last datagram came
+    /// from, which is what an outstation normally wants: a master that comes
+    /// back on a new source port is answered there. Each new sender is put to
+    /// the session's security policy, if it has one, before it is served. The
+    /// channel has one peer at a time, so masters whose requests overlap need a
+    /// channel each.
     /// </summary>
     public string RemoteAddr { get; set; } = "";
 
-    /// <summary>Discard datagrams whose endpoint differs from the configured or learned peer.</summary>
+    /// <summary>
+    /// Discard datagrams whose endpoint differs from the configured peer, or
+    /// without one from whoever wrote first. A master that changes its source
+    /// port is locked out while this is set.
+    /// </summary>
     public bool PinPeer { get; set; }
 }
 
@@ -78,6 +86,9 @@ public sealed class UdpChannel : IChannel, IObservedChannel
             }
         }
     }
+
+    /// <summary>Whether replies go to whoever sent the latest datagram.</summary>
+    private bool FollowsSenders => string.IsNullOrEmpty(_cfg.RemoteAddr) && !_cfg.PinPeer;
 
     /// <inheritdoc/>
     public Task<Stream> ConnectAsync(CancellationToken cancellationToken) =>
@@ -247,27 +258,42 @@ public sealed class UdpChannel : IChannel, IObservedChannel
                         continue;
                     }
 
-                    if (!foreign && result.Buffer.Length != 0)
+                    if ((!foreign || _channel.FollowsSenders) && result.Buffer.Length != 0)
                     {
                         _identified = sender;
                     }
                 }
 
-                if (remote is null && result.Buffer.Length != 0)
+                // The peer is learned from the first datagram, and with no
+                // configured one and no pinning it follows the latest sender, so
+                // that a master back on a new source port is answered there. An
+                // empty datagram carries no request and never changes it.
+                var moved = false;
+                if (result.Buffer.Length != 0)
                 {
                     lock (_channel._gate)
                     {
-                        remote = _channel._remote ??= result.RemoteEndPoint;
+                        if (_channel._remote is null)
+                        {
+                            _channel._remote = sender;
+                        }
+                        else if (_channel.FollowsSenders && !_channel._remote.Equals(sender))
+                        {
+                            _channel._remote = sender;
+                            moved = true;
+                        }
+
+                        remote = _channel._remote;
                     }
                 }
 
-                if (remote is not null && !remote.Equals(result.RemoteEndPoint))
+                if (moved || (remote is not null && !remote.Equals(sender)))
                 {
                     Interlocked.Increment(ref _channel._foreignSources);
                     _security?.ForConnection(_channel, this).Emit(new(SecurityEventKind.ConnUDPForeignSource)
                     {
                         Action = _channel._cfg.PinPeer ? SecurityAction.Ignored : SecurityAction.Observed,
-                        Peer = new SecurityPeer { Network = "udp", Remote = result.RemoteEndPoint.ToString() },
+                        Peer = new SecurityPeer { Network = "udp", Remote = sender.ToString() },
                     });
                     if (_channel._cfg.PinPeer)
                     {
@@ -309,7 +335,7 @@ public sealed class UdpChannel : IChannel, IObservedChannel
             {
                 // Nothing has been heard from yet, so there is nowhere to send.
                 // This is normal for an outstation that has not been polled.
-                throw new NoConnectionException("channel: no UDP peer known yet");
+                throw new NoPeerException();
             }
 
             await client.SendAsync(buffer, remote, cancellationToken).ConfigureAwait(false);

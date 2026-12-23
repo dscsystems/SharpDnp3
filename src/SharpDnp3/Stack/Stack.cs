@@ -409,6 +409,9 @@ internal sealed class ProtocolStack
         }
     }
 
+    /// <summary>Told the source of each link status request the stack answers.</summary>
+    public Action<ushort>? LinkStatusRequested { get; set; }
+
     private void Drain(IByteSink sink, Action<Received> onFragment)
     {
         // TryNext returning false is the ordinary case: the buffered octets do
@@ -498,6 +501,11 @@ internal sealed class ProtocolStack
                         Action = res.Discarded ? SecurityAction.Ignored : SecurityAction.Observed,
                     });
                 }
+                if (res.Reply is not null && f.Header.Control.Func == LinkFunction.RequestLinkStatus)
+                {
+                    LinkStatusRequested?.Invoke(f.Header.Src);
+                }
+
                 if (res.Reply is { } reply)
                 {
                     // A separate buffer from the transmit path: answering an

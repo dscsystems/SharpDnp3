@@ -157,14 +157,75 @@ public sealed class CommandResult
     /// </summary>
     public IReadOnlyList<Command> Commands { get; init; } = [];
 
+    /// <summary>The first way the echo differed from the request.</summary>
+    private string? _mismatch;
+
+    /// <summary>
+    /// Fills in the result from what has been echoed so far, matching the echo
+    /// to the request position by position. A command the echo does not account
+    /// for is reported as UNDEFINED.
+    /// </summary>
+    internal void Check(IReadOnlyList<CommandEcho> echo)
+    {
+        Statuses.Clear();
+        _mismatch = null;
+        if (echo.Count == 0)
+        {
+            return;
+        }
+
+        for (var i = 0; i < Commands.Count; i++)
+        {
+            var c = Commands[i];
+            var status = CommandStatus.Undefined;
+            if (i >= echo.Count)
+            {
+                _mismatch ??= string.Format(CultureInfo.InvariantCulture, "index {0} was not echoed", c.Index);
+            }
+            else if (echo[i].GV != c.GV || echo[i].Index != c.Index || echo[i].Data.Length != c.Data.Length)
+            {
+                _mismatch ??= string.Format(
+                    CultureInfo.InvariantCulture,
+                    "the echo of index {0} is for a different object or point", c.Index);
+            }
+            else
+            {
+                var last = c.Data.Length - 1;
+                status = (CommandStatus)echo[i].Data[last];
+
+                // A refusal stands on its status. A success is only a success
+                // for the command that was sent.
+                if (status.OK() && !echo[i].Data.AsSpan(0, last).SequenceEqual(c.Data.AsSpan(0, last)))
+                {
+                    status = CommandStatus.Undefined;
+                    _mismatch ??= string.Format(
+                        CultureInfo.InvariantCulture, "the echo of index {0} changed the command", c.Index);
+                }
+            }
+
+            Statuses.Add(status);
+        }
+
+        if (echo.Count > Commands.Count)
+        {
+            _mismatch ??= string.Format(
+                CultureInfo.InvariantCulture,
+                "{0} command objects echoed for {1} sent", echo.Count, Commands.Count);
+        }
+    }
+
     /// <summary>Reports whether every command succeeded.</summary>
     /// <remarks>
     /// A multi-command request can partially succeed, and treating that as
-    /// success would tell an operator a breaker operated when it did not.
+    /// success would tell an operator a breaker operated when it did not. For
+    /// the same reason the echo must account for every command that was sent: an
+    /// outstation that answers for only some of them, or for something else, has
+    /// not confirmed the request.
     /// </remarks>
     public bool OK()
     {
-        if (Statuses.Count == 0)
+        if (_mismatch is not null || Statuses.Count == 0 ||
+            (Commands.Count > 0 && Statuses.Count != Commands.Count))
         {
             return false;
         }
@@ -211,6 +272,16 @@ public sealed class CommandResult
 
             var idx = i < Commands.Count ? Commands[i].Index : (ushort)0;
             b.Append(CultureInfo.InvariantCulture, $"index {idx}: {Statuses[i].ToDisplayString()}");
+        }
+
+        if (_mismatch is not null)
+        {
+            if (b.Length > 0)
+            {
+                b.Append("; ");
+            }
+
+            b.Append(_mismatch);
         }
 
         return new Dnp3Exception("master: command failed: " + b);
@@ -307,10 +378,21 @@ internal static class CommandCodec
     /// <summary>Reads the statuses out of an outstation's echo.</summary>
     public static void ParseCommandStatuses(Fragment frag, List<CommandStatus> output)
     {
+        // The status is the last octet of every command object.
+        foreach (var e in ParseCommandEcho(frag))
+        {
+            output.Add((CommandStatus)e.Data[^1]);
+        }
+    }
+
+    /// <summary>Reads the command objects out of an outstation's echo.</summary>
+    public static List<CommandEcho> ParseCommandEcho(Fragment frag)
+    {
+        var output = new List<CommandEcho>();
         foreach (var h in frag.Objects)
         {
-            if (!ObjectRegistry.TryLookup(GroupVar.GV(h.Group, h.Variation), out var d) ||
-                d.Kind != Kind.Command)
+            var gv = GroupVar.GV(h.Group, h.Variation);
+            if (!ObjectRegistry.TryLookup(gv, out var d) || d.Kind != Kind.Command)
             {
                 continue;
             }
@@ -336,10 +418,27 @@ internal static class CommandCodec
                     break;
                 }
 
-                // The status is the last octet of every command object.
-                output.Add((CommandStatus)data[off + prefixLen + size - 1]);
+                long index = -1;
+                if (prefixLen > 0)
+                {
+                    index = 0;
+                    for (var k = prefixLen - 1; k >= 0; k--)
+                    {
+                        index = (index << 8) | data[off + k];
+                    }
+                }
+
+                output.Add(new CommandEcho(gv, index, data.Slice(off + prefixLen, size).ToArray()));
                 off += prefixLen + size;
             }
         }
+
+        return output;
     }
 }
+
+/// <summary>One command object as an outstation echoed it.</summary>
+/// <param name="GV">The group and variation.</param>
+/// <param name="Index">The point, or -1 when the object carried no index prefix.</param>
+/// <param name="Data">The object, status octet last.</param>
+internal readonly record struct CommandEcho(GroupVar GV, long Index, byte[] Data);

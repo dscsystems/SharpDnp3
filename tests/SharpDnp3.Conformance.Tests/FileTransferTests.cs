@@ -95,6 +95,25 @@ public class FileTransferTests : IDisposable
         }
     }
 
+    /// <summary>Appending adds to what is there, and a short source is an error.</summary>
+    [Fact]
+    public async Task AppendAddsAndAShortSourceFails()
+    {
+        Write("log.txt", "one,"u8.ToArray());
+
+        await WithPairAsync(async (master, _) =>
+        {
+            using var more = new MemoryStream("two,ignored"u8.ToArray());
+            await master.AppendFileAsync("/log.txt", more, 4);
+            Assert.Equal("one,two,"u8.ToArray(), await master.ReadFileBytesAsync("/log.txt"));
+
+            using var tooShort = new MemoryStream(new byte[3]);
+            var e = await Assert.ThrowsAnyAsync<Dnp3Exception>(
+                () => master.WriteFileAsync("/short.bin", tooShort, 10));
+            Assert.IsType<EndOfStreamException>(e.InnerException);
+        });
+    }
+
     /// <summary>A file read end to end returns exactly what is on disk.</summary>
     [Fact]
     public async Task ReadFileReturnsItsContents()
@@ -233,7 +252,7 @@ public class FileTransferTests : IDisposable
         {
             var info = await master.FileInfoAsync("/info.txt");
 
-            Assert.Equal("info.txt", info.Name);
+            Assert.Equal("/info.txt", info.Name);
             Assert.Equal(42u, info.Size);
             Assert.False(info.IsDirectory);
         });

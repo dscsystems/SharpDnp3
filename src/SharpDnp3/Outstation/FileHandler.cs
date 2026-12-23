@@ -130,6 +130,19 @@ public interface IFileHandler
     FileStatus Delete(string name);
 }
 
+/// <summary>
+/// Optionally implemented by the stream <see cref="IFileHandler.OpenWrite"/>
+/// returns. A write that ends without completing (aborted by the master, closed
+/// short, timed out or cut off with the connection) calls <see cref="Abort"/>
+/// instead of disposing the stream, so that the writer can discard what
+/// arrived. Without it the stream is disposed either way.
+/// </summary>
+public interface IFileAborter
+{
+    /// <summary>Releases the stream and discards what was written to it.</summary>
+    void Abort();
+}
+
 /// <summary>Refuses every request.</summary>
 /// <remarks>
 /// It is what a handler that has not been wired up should be: an outstation

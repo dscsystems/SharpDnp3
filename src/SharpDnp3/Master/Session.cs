@@ -214,6 +214,11 @@ public sealed partial class MasterSession
     private readonly Scheduler _sched = new();
     private MasterTask? _inflight;
 
+    // The next step of a chain, and the application confirmations, waiting for
+    // the link layer to finish its last fragment.
+    private MasterTask? _held;
+    private readonly List<byte[]> _heldConfirms = [];
+
     private readonly Channel<MasterTask> _submit =
         Channel.CreateBounded<MasterTask>(new BoundedChannelOptions(32)
         {
@@ -735,6 +740,11 @@ public sealed partial class MasterSession
             return Max(_linkDeadline - now, floor);
         }
 
+        if (_stack is not null && _stack.Busy && (_held is not null || _sched.Peek() is not null))
+        {
+            return _cfg.LinkTimeout;
+        }
+
         if (_sched.Peek() is { } t)
         {
             return Max(t.Due - now, floor);
@@ -753,8 +763,27 @@ public sealed partial class MasterSession
     /// <summary>Sends the next due task if nothing is in flight.</summary>
     private void RunDueTask()
     {
-        if (_inflight is not null)
+        // A confirmed link may still be waiting for the acknowledgement of the
+        // last fragment, such as the application confirmation of the previous
+        // response. Confirmations held back go first, and go whatever else is
+        // outstanding.
+        while (_heldConfirms.Count > 0 && !_stack!.Busy)
         {
+            var frag = _heldConfirms[0];
+            _heldConfirms.RemoveAt(0);
+            TrySendConfirm(frag);
+        }
+
+        if (_inflight is not null || _stack!.Busy)
+        {
+            return;
+        }
+
+        // Then the next step of a chain, ahead of everything queued.
+        if (_held is { } held)
+        {
+            _held = null;
+            SendTask(held);
             return;
         }
 
@@ -778,9 +807,23 @@ public sealed partial class MasterSession
     private void SendTask(MasterTask t)
     {
         t.Failure = null;
+        if (t.Op is { IsCancelled: true })
+        {
+            CompleteTask(t, new AbandonedRequestException());
+            return;
+        }
+
         if (_cfg.SecureAuthentication is not null && t.FuncCode != FuncCode.AuthRequest && !SecurityReady())
         {
             SendTask(NewSessionKeysTask(t));
+            return;
+        }
+
+        // The next step of a chain can be ready before a confirmed link has had
+        // the confirmation of the previous response acknowledged.
+        if (_stack!.Busy)
+        {
+            _held = t;
             return;
         }
 
@@ -801,7 +844,16 @@ public sealed partial class MasterSession
                 t.FuncCode,
                 Iin.None));
 
-            t.Build?.Invoke(b);
+            if (!t.WhileWanted(() =>
+                {
+                    t.Build?.Invoke(b);
+                    t.Op?.MarkSent();
+                }))
+            {
+                CompleteTask(t, new AbandonedRequestException());
+                return;
+            }
+
             fragment = b.ToArray();
             if (_cfg.SecureAuthentication is not null && t.FuncCode != FuncCode.AuthRequest)
             {
@@ -909,6 +961,24 @@ public sealed partial class MasterSession
             _sched.Push(t.CloneForPeriod(_time.GetUtcNow() + t.Period));
         }
 
+        // Only the task holding the completion source ends the caller's request.
+        if (t.Op?.Settle(t.Done is not null) == true)
+        {
+            // Let go of whatever the request still holds on the outstation.
+            // Over a lost connection there is nothing to send it on.
+            if (t.Abandon is not null && error is not NoConnectionException && t.Abandon() is { } release)
+            {
+                // The caller is waiting on the release, not on this task, and
+                // it goes ahead of everything queued.
+                release.Done = t.Done;
+                t.Done = null;
+                release.Due = DateTimeOffset.MinValue;
+                _sched.Push(release);
+            }
+
+            error = new AbandonedRequestException();
+        }
+
         t.Finish(error);
     }
 
@@ -917,6 +987,13 @@ public sealed partial class MasterSession
     /// </summary>
     private void FailInflight(Exception error)
     {
+        _heldConfirms.Clear();
+        if (_held is { } held)
+        {
+            _held = null;
+            CompleteTask(held, error);
+        }
+
         if (_inflight is null)
         {
             return;
@@ -1178,7 +1255,10 @@ public sealed partial class MasterSession
         }
 
         Deliver(frag, unsolicited: false);
-        t.OnFragment?.Invoke(frag);
+        if (t.OnFragment is { } onFragment)
+        {
+            t.OnResponse(() => onFragment(frag));
+        }
 
         if (frag.Header.Control.Con)
         {
@@ -1194,7 +1274,10 @@ public sealed partial class MasterSession
         }
 
         _inflight = null;
-        t.OnDone?.Invoke(frag.Header.Iin);
+        if (t.OnDone is { } onDone)
+        {
+            t.OnResponse(() => onDone(frag.Header.Iin));
+        }
 
         if (t.Failure is { } failure)
         {
@@ -1216,11 +1299,23 @@ public sealed partial class MasterSession
         // scheduler, so nothing can be interleaved between the two.
         if (t.Next is not null)
         {
-            var nt = t.Next();
+            // A cancelled request goes no further: in particular, a SELECT
+            // nobody is waiting on is never followed by its OPERATE.
+            MasterTask? nt = null;
+            t.WhileWanted(() => nt = t.Next());
             if (nt is not null)
             {
+                nt.Op = t.Op;
                 nt.Done = t.Done;
                 t.Done = null;
+
+                // What is held open on the outstation is now the next step's to
+                // let go of: a cancellation landing here must not release it
+                // twice.
+                if (nt.Abandon is not null)
+                {
+                    t.Abandon = null;
+                }
                 CompleteTask(t, null);
                 SendTask(nt);
                 return;
@@ -1293,13 +1388,24 @@ public sealed partial class MasterSession
             FuncCode.Confirm,
             Iin.None));
 
+        if (_stack!.Busy)
+        {
+            _heldConfirms.Add([.. dst]);
+            return;
+        }
+
+        TrySendConfirm([.. dst]);
+    }
+
+    private void TrySendConfirm(byte[] fragment)
+    {
         try
         {
-            Send([.. dst]);
+            Send(fragment);
         }
         catch (Dnp3Exception ex)
         {
-            _log.Log(Dnp3LogLevel.Warn, "confirm failed", ("err", ex.Message), ("seq", seq));
+            _log.Log(Dnp3LogLevel.Warn, "confirm failed", ("err", ex.Message));
         }
     }
 

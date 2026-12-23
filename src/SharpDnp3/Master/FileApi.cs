@@ -131,11 +131,31 @@ public sealed partial class MasterSession
     /// it: an outstation deciding whether it has room for a firmware image asks
     /// before the first block, not after the last.
     /// </remarks>
-    public async Task WriteFileAsync(
+    public Task WriteFileAsync(
         string name,
         Stream source,
         uint size,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        SendFileAsync(name, source, size, FileOpenMode.Write, cancellationToken);
+
+    /// <summary>
+    /// <see cref="WriteFileAsync"/> for a file opened in append mode: the
+    /// <paramref name="size"/> octets read from <paramref name="source"/> are
+    /// added at the end of the named file instead of replacing it.
+    /// </summary>
+    public Task AppendFileAsync(
+        string name,
+        Stream source,
+        uint size,
+        CancellationToken cancellationToken = default) =>
+        SendFileAsync(name, source, size, FileOpenMode.Append, cancellationToken);
+
+    private async Task SendFileAsync(
+        string name,
+        Stream source,
+        uint size,
+        FileOpenMode mode,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         ArgumentNullException.ThrowIfNull(source);
@@ -153,7 +173,11 @@ public sealed partial class MasterSession
         // file is never held in memory whole.
         MasterTask? WriteStep()
         {
-            var buf = new byte[t.BlockSize];
+            // The declared size bounds what is taken from the source, and the
+            // source ending before it is a failure: the outstation was promised
+            // that much.
+            var remaining = size - t.Transferred;
+            var buf = new byte[Math.Min(t.BlockSize, remaining)];
             var n = 0;
             try
             {
@@ -172,21 +196,30 @@ public sealed partial class MasterSession
             {
                 t.Fail(new Dnp3Exception(string.Format(
                     CultureInfo.InvariantCulture,
-                    "master: reading {0} to send: {1}", name, ex.Message)));
+                    "master: reading {0} to send: {1}", name, ex.Message), ex));
                 return null;
             }
 
-            // Short means the source is exhausted, so this is the final block.
-            // An empty file still sends one: the last-block flag is what tells
-            // the outstation the transfer is complete.
-            var last = n < buf.Length;
-            return FileWriteTask(
-                t, buf[..n], last, () => t.Last ? FileCloseTask(t) : WriteStep());
+            if (n < buf.Length)
+            {
+                t.Fail(new Dnp3Exception(
+                    string.Format(
+                        CultureInfo.InvariantCulture,
+                        "master: reading {0} to send: {1} of {2} octets: unexpected end of stream",
+                        name, t.Transferred + n, size),
+                    new EndOfStreamException()));
+                return null;
+            }
+
+            // An empty file still sends one block: the last-block flag is what
+            // tells the outstation the transfer is complete.
+            var last = buf.Length == remaining;
+            return FileWriteTask(t, buf, last, () => t.Last ? FileCloseTask(t) : WriteStep());
         }
 
         await RunTransferAsync(
                 t,
-                FileOpenTask(t, FileOpenMode.Write, BlockSizeForTransfer(), WriteStep),
+                FileOpenTask(t, mode, BlockSizeForTransfer(), WriteStep),
                 cancellationToken)
             .ConfigureAwait(false);
     }
@@ -288,7 +321,7 @@ public sealed partial class MasterSession
             await RunTaskAsync(first, cancellationToken).ConfigureAwait(false);
             failure = t.Error;
         }
-        catch (Exception ex) when (ex is Dnp3Exception or OperationCanceledException)
+        catch (Dnp3Exception ex)
         {
             failure = ex;
         }
@@ -300,9 +333,9 @@ public sealed partial class MasterSession
 
         // The chain stopped early. If a handle was issued, the outstation is
         // holding the file open and will keep refusing transfers until its own
-        // timeout expires — so the close is attempted even when the caller's
-        // token is already cancelled, and bounded so a dead link cannot hang
-        // here.
+        // timeout expires, so it is let go of here. A cancelled transfer never
+        // reaches this: the session loop releases it, and its state is no longer
+        // this caller's to read.
         if (t.Handle != 0 && !t.Closed)
         {
             using var closeCts = new CancellationTokenSource(_cfg.ResponseTimeout);

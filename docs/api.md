@@ -887,6 +887,27 @@ configured type.
 back: the outstation answers with how long it expects to be unavailable and then
 restarts.
 
+### Freezes, class assignment and management
+
+```csharp
+public Task ScanAllAsync(byte group, byte variation = 0, CancellationToken ct = default);
+public Task FreezeAsync(FreezeRequest request, CancellationToken ct = default);
+public Task AssignClassAsync(Class cls, IReadOnlyList<PointSet> points, CancellationToken ct = default);
+public Task InitializeDataAsync(IReadOnlyList<PointSet>? points = null, CancellationToken ct = default);
+public Task InitializeApplicationAsync(IReadOnlyList<string> names, CancellationToken ct = default);
+public Task StartApplicationAsync(IReadOnlyList<string> names, CancellationToken ct = default);
+public Task StopApplicationAsync(IReadOnlyList<string> names, CancellationToken ct = default);
+public Task SaveConfigurationAsync(CancellationToken ct = default);
+public Task<ActivationResult> ActivateConfigurationAsync(IReadOnlyList<string> files, CancellationToken ct = default);
+```
+
+`PointSet.All(group)` and `PointSet.Range(group, start, stop)` name points.
+`FreezeRequest` has `Points` (empty: every counter), `Clear`, `At`, `Interval`
+and `NoReply`; only groups 20 and 30 can be frozen.
+
+Cancelling a request withdraws it: it is not sent if still queued, and no later
+step of it is sent. A command already transmitted cannot be recalled.
+
 ## IMasterHandler
 
 ```csharp
@@ -953,6 +974,9 @@ through `HandleAnalog`).
 public interface ICommandEventHandler { void HandleCommandEvent(HeaderInfo info, IReadOnlyList<Indexed<CommandEvent>> values); }
 public interface IFrozenAnalogHandler { void HandleFrozenAnalog(HeaderInfo info, IReadOnlyList<Indexed<Analog>> values); }
 public interface IDatasetHandler      { void HandleDataset(HeaderInfo info, byte[] data); } // whole encoded object, groups 85-88
+public interface ITimeAndIntervalHandler   { void HandleTimeAndInterval(HeaderInfo info, IReadOnlyList<Indexed<TimeAndInterval>> values); }
+public interface IDeadbandHandler          { void HandleDeadband(HeaderInfo info, IReadOnlyList<Indexed<double>> values); }           // group 34
+public interface ISecurityStatisticHandler { void HandleSecurityStatistic(HeaderInfo info, IReadOnlyList<Indexed<SecurityStatistic>> values); } // g121, g122
 ```
 
 `ChannelHandler` implements the first two; its `Update` carries `FrozenAnalog` and
@@ -1184,6 +1208,7 @@ public sealed class UnsolicitedConfig
 
 public sealed class ClockConfig
 {
+    public bool Synchronized { get; set; }     // the clock is set by GPS, NTP or similar: no NEED_TIME at start
     public TimeSpan SyncInterval { get; set; } // NEED_TIME again this long after a clock write; zero: never
     public TimeSpan Holdover { get; set; }     // then unsynchronized this much later; zero: at once
 }
@@ -1234,10 +1259,14 @@ public sealed class DatabaseConfig
     public int OctetString { get; set; }
 
     public Class DefaultClass { get; set; } // applied to every point at construction
+
+    public IReadOnlyDictionary<PointType, IReadOnlyList<ushort>>? Indexes { get; set; } // gapped indexes
+    public bool FrozenEventsOnChange { get; set; } // frozen points event only when the value changes
 }
 ```
 
-Each count is the number of points of that type, indexed `0..n-1`.
+Each count is the number of points of that type, indexed `0..n-1`. A type listed
+in `Indexes` has exactly those points instead, and its count is ignored.
 
 ```csharp
 public void UpdateBinary(ushort index, Binary v);
@@ -1370,6 +1399,10 @@ restart: the request is then answered NO_FUNC_CODE_SUPPORT with no time delay.
 outstation clears NEED_TIME and reports timestamps as synchronized from a clock
 nobody set. Derive from it only to override `WriteAbsoluteTime` with something
 that applies the time, or pass a null application, which does.
+
+An application may also implement `ILinkStatusObserver`
+(`LinkStatusRequested(source)`) and `IBroadcastObserver`
+(`BroadcastReceived(broadcast)`). Both are called on the session loop.
 
 ## ICommandHandler
 

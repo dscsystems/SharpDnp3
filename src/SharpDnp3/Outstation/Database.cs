@@ -94,6 +94,66 @@ public sealed class DatabaseConfig
     /// points afterwards with <see cref="Database.Configure"/>.
     /// </summary>
     public Class DefaultClass { get; set; }
+
+    /// <summary>
+    /// Names the points of a type one by one, for a device whose indexes have
+    /// gaps. A type listed here has exactly these points, in whatever order
+    /// they are given, and its count above is ignored; a type that is not has
+    /// the points from zero up to its count.
+    /// </summary>
+    /// <remarks>
+    /// A read of a range with gaps in it reports the points that exist, and
+    /// PARAMETER_ERROR for the ones that do not. Storage is kept up to the
+    /// highest index of each type. <see cref="TimeAndInterval"/> cannot be
+    /// listed.
+    /// </remarks>
+    public IReadOnlyDictionary<PointType, IReadOnlyList<ushort>>? Indexes { get; set; }
+
+    /// <summary>
+    /// Has a freeze raise an event only for a point whose frozen value or flags
+    /// it changed; a frozen analog must also move past its deadband. By default
+    /// every frozen point raises one, since the event is also how a master
+    /// learns when the freeze was made.
+    /// </summary>
+    public bool FrozenEventsOnChange { get; set; }
+
+    /// <summary>
+    /// Returns a copy with the count of every type listed in
+    /// <see cref="Indexes"/> set to the number of points listed, and the lists
+    /// sorted, without repeats, and independent of the caller's.
+    /// </summary>
+    internal DatabaseConfig Resolved()
+    {
+        var c = (DatabaseConfig)MemberwiseClone();
+        if (Indexes is null)
+        {
+            return c;
+        }
+
+        var indexes = new Dictionary<PointType, IReadOnlyList<ushort>>(Indexes.Count);
+        foreach (var (pt, given) in Indexes)
+        {
+            ushort[] list = [.. given.Distinct().Order()];
+            indexes[pt] = list;
+            switch (pt)
+            {
+                case PointType.Binary: c.Binary = list.Length; break;
+                case PointType.DoubleBitBinary: c.DoubleBitBinary = list.Length; break;
+                case PointType.Counter: c.Counter = list.Length; break;
+                case PointType.FrozenCounter: c.FrozenCounter = list.Length; break;
+                case PointType.Analog: c.Analog = list.Length; break;
+                case PointType.FrozenAnalog: c.FrozenAnalog = list.Length; break;
+                case PointType.VirtualTerminal: c.VirtualTerminal = list.Length; break;
+                case PointType.BinaryOutputStatus: c.BinaryOutputStatus = list.Length; break;
+                case PointType.AnalogOutputStatus: c.AnalogOutputStatus = list.Length; break;
+                case PointType.OctetString: c.OctetString = list.Length; break;
+                default: break;
+            }
+        }
+
+        c.Indexes = indexes;
+        return c;
+    }
 }
 
 /// <summary>
@@ -109,6 +169,12 @@ internal sealed class Point<T>
     public double Reported;
 
     public bool HasEvent;
+
+    /// <summary>
+    /// Marks a gap in a type whose indexes are sparse: storage with no point in
+    /// it. It never changes once the database is built.
+    /// </summary>
+    public bool Absent;
 
     /// <summary>
     /// Decides whether an update warrants an event, and records that the point
@@ -183,6 +249,9 @@ public sealed partial class Database
     private readonly Point<byte[]>[] _octet;
 
     private readonly EventBuffer? _events;
+
+    /// <summary>The configuration the database was built from, resolved.</summary>
+    private readonly DatabaseConfig _config;
 
     /// <summary>
     /// The buffers of the masters currently attached, replaced wholesale so a
@@ -328,59 +397,120 @@ public sealed partial class Database
         ArgumentNullException.ThrowIfNull(config);
 
         _events = events;
-        _binary = MakePoints<Binary>(config.Binary, PointType.Binary, config.DefaultClass);
-        _doubleBit = MakePoints<DoubleBitBinary>(
-            config.DoubleBitBinary, PointType.DoubleBitBinary, config.DefaultClass);
-        _counter = MakePoints<Counter>(config.Counter, PointType.Counter, config.DefaultClass);
-        _frozen = MakePoints<FrozenCounter>(
-            config.FrozenCounter, PointType.FrozenCounter, config.DefaultClass);
-        _analog = MakePoints<Analog>(config.Analog, PointType.Analog, config.DefaultClass);
-        _frozenAnalog = MakePoints<Analog>(
-            config.FrozenAnalog, PointType.FrozenAnalog, config.DefaultClass);
-        _timeAndInterval = new TimeAndInterval[Math.Max(config.TimeAndInterval, 0)];
-        _terminal = MakePoints<byte[]>(
-            config.VirtualTerminal, PointType.VirtualTerminal, config.DefaultClass);
-        _binaryOut = MakePoints<BinaryOutputStatus>(
-            config.BinaryOutputStatus, PointType.BinaryOutputStatus, config.DefaultClass);
-        _analogOut = MakePoints<AnalogOutputStatus>(
-            config.AnalogOutputStatus, PointType.AnalogOutputStatus, config.DefaultClass);
-        _octet = MakePoints<byte[]>(config.OctetString, PointType.OctetString, config.DefaultClass);
+        var c = _config = config.Resolved();
+        _binary = MakePoints<Binary>(c, PointType.Binary);
+        _doubleBit = MakePoints<DoubleBitBinary>(c, PointType.DoubleBitBinary);
+        _counter = MakePoints<Counter>(c, PointType.Counter);
+        _frozen = MakePoints<FrozenCounter>(c, PointType.FrozenCounter);
+        _analog = MakePoints<Analog>(c, PointType.Analog);
+        _frozenAnalog = MakePoints<Analog>(c, PointType.FrozenAnalog);
+        _timeAndInterval = new TimeAndInterval[Math.Max(c.TimeAndInterval, 0)];
+        _terminal = MakePoints<byte[]>(c, PointType.VirtualTerminal);
+        _binaryOut = MakePoints<BinaryOutputStatus>(c, PointType.BinaryOutputStatus);
+        _analogOut = MakePoints<AnalogOutputStatus>(c, PointType.AnalogOutputStatus);
+        _octet = MakePoints<byte[]>(c, PointType.OctetString);
     }
 
-    private static Point<T>[] MakePoints<T>(int n, PointType pt, Class cls)
+    private static Point<T>[] MakePoints<T>(DatabaseConfig config, PointType pt)
     {
+        var n = TypeCount(config, pt);
+        IReadOnlyList<ushort>? list = null;
+        config.Indexes?.TryGetValue(pt, out list);
+        if (list is { Count: > 0 })
+        {
+            n = list[^1] + 1; // sorted, so the last is the highest
+        }
+
         var pts = new Point<T>[Math.Max(n, 0)];
         for (var i = 0; i < pts.Length; i++)
         {
             pts[i] = new Point<T>
             {
+                Absent = list is not null,
                 Config = new PointConfig
                 {
-                    Class = cls,
+                    Class = config.DefaultClass,
                     StaticVariation = DefaultStaticVariation(pt),
                     EventVariation = DefaultEventVariation(pt),
                 },
             };
         }
 
+        if (list is not null)
+        {
+            foreach (var i in list)
+            {
+                pts[i].Absent = false;
+            }
+        }
+
         return pts;
     }
 
-    /// <summary>Returns how many points of each type the database holds.</summary>
-    public DatabaseConfig Counts() => new()
+    /// <summary>Reports whether there is a point at an index of a type's storage.</summary>
+    private static bool Present<T>(Point<T>[] pts, int i) => i >= 0 && i < pts.Length && !pts[i].Absent;
+
+    /// <summary>
+    /// Returns how many points of each type the database holds. For the types
+    /// whose indexes were listed, <see cref="DatabaseConfig.Indexes"/> says
+    /// which they are, in order.
+    /// </summary>
+    public DatabaseConfig Counts() => _config.Resolved(); // a copy, so the caller cannot change ours
+
+    private static int TypeCount(DatabaseConfig c, PointType pt) => ResponseWriter.TypeCount(c, pt);
+
+    /// <summary>Returns how many points of a type there are.</summary>
+    internal int Count(PointType pt) => TypeCount(_config, pt);
+
+    /// <summary>Returns one more than the highest index of a type.</summary>
+    internal int Extent(PointType pt) =>
+        _config.Indexes is { } all && all.TryGetValue(pt, out var list) && list.Count > 0
+            ? list[^1] + 1
+            : Count(pt);
+
+    /// <summary>Reports whether a type has a point at an index.</summary>
+    internal bool Has(PointType pt, ushort index) =>
+        _config.Indexes is { } all && all.TryGetValue(pt, out var list)
+            ? Array.BinarySearch((ushort[])list, index) >= 0
+            : index < Count(pt);
+
+    /// <summary>
+    /// Calls <paramref name="action"/> for each run of consecutive points a
+    /// type has from <paramref name="start"/> through <paramref name="stop"/>.
+    /// A type without gaps has at most one.
+    /// </summary>
+    internal void EachRun(PointType pt, ushort start, ushort stop, Action<ushort, ushort> action)
     {
-        Binary = _binary.Length,
-        DoubleBitBinary = _doubleBit.Length,
-        Counter = _counter.Length,
-        FrozenCounter = _frozen.Length,
-        Analog = _analog.Length,
-        FrozenAnalog = _frozenAnalog.Length,
-        TimeAndInterval = _timeAndInterval.Length,
-        VirtualTerminal = _terminal.Length,
-        BinaryOutputStatus = _binaryOut.Length,
-        AnalogOutputStatus = _analogOut.Length,
-        OctetString = _octet.Length,
-    };
+        if (_config.Indexes is not { } all || !all.TryGetValue(pt, out var indexes))
+        {
+            var n = Count(pt);
+            if (start < n && start <= stop)
+            {
+                action(start, (ushort)Math.Min(stop, n - 1));
+            }
+
+            return;
+        }
+
+        var list = (ushort[])indexes;
+        var i = Array.BinarySearch(list, start);
+        if (i < 0)
+        {
+            i = ~i;
+        }
+
+        while (i < list.Length && list[i] <= stop)
+        {
+            var j = i;
+            while (j + 1 < list.Length && list[j + 1] == list[j] + 1 && list[j + 1] <= stop)
+            {
+                j++;
+            }
+
+            action(list[i], list[j]);
+            i = j + 1;
+        }
+    }
 
     /// <summary>Sets the reporting configuration for one point.</summary>
     /// <remarks>
@@ -437,7 +567,7 @@ public sealed partial class Database
 
     private static bool SetConfig<T>(Point<T>[] pts, ushort index, PointConfig config)
     {
-        if (index >= pts.Length)
+        if (!Present(pts, index))
         {
             return false;
         }
@@ -513,7 +643,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _binary.Length)
+            if (!Present(_binary, index))
             {
                 return;
             }
@@ -540,7 +670,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _doubleBit.Length)
+            if (!Present(_doubleBit, index))
             {
                 return;
             }
@@ -567,7 +697,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _binaryOut.Length)
+            if (!Present(_binaryOut, index))
             {
                 return;
             }
@@ -594,7 +724,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _counter.Length)
+            if (!Present(_counter, index))
             {
                 return;
             }
@@ -629,7 +759,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _frozen.Length)
+            if (!Present(_frozen, index))
             {
                 return;
             }
@@ -650,7 +780,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _analog.Length)
+            if (!Present(_analog, index))
             {
                 return;
             }
@@ -678,7 +808,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index < _frozenAnalog.Length)
+            if (Present(_frozenAnalog, index))
             {
                 SetFrozenAnalog(index, v, freeze: false);
             }
@@ -687,7 +817,8 @@ public sealed partial class Database
 
     /// <summary>
     /// <see cref="SetFrozen"/> for a frozen analog: its deadband decides whether
-    /// a stored value reports, and a freeze always does.
+    /// a stored value reports, and a freeze always does when
+    /// <paramref name="freeze"/> is set.
     /// </summary>
     private void SetFrozenAnalog(int index, Analog v, bool freeze)
     {
@@ -732,8 +863,13 @@ public sealed partial class Database
             var n = Math.Min(_analog.Length, _frozenAnalog.Length);
             for (var i = (int)start; i <= stop && i < n; i++)
             {
+                if (!Present(_analog, i) || !Present(_frozenAnalog, i))
+                {
+                    continue;
+                }
+
                 var v = _analog[i].Value with { Time = at };
-                SetFrozenAnalog(i, v, freeze: true);
+                SetFrozenAnalog(i, v, freeze: !_config.FrozenEventsOnChange);
                 if (!clear)
                 {
                     continue;
@@ -778,7 +914,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _terminal.Length || v.Length is 0 or > 255)
+            if (!Present(_terminal, index) || v.Length is 0 or > 255)
             {
                 return;
             }
@@ -807,7 +943,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _binaryOut.Length)
+            if (!Present(_binaryOut, index))
             {
                 return;
             }
@@ -848,7 +984,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _analogOut.Length)
+            if (!Present(_analogOut, index))
             {
                 return;
             }
@@ -907,7 +1043,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _analogOut.Length)
+            if (!Present(_analogOut, index))
             {
                 return;
             }
@@ -942,7 +1078,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _octet.Length)
+            if (!Present(_octet, index))
             {
                 return;
             }
@@ -1078,7 +1214,7 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            if (index >= _terminal.Length)
+            if (!Present(_terminal, index))
             {
                 value = [];
                 return false;
@@ -1122,7 +1258,7 @@ public sealed partial class Database
 
     private static bool Get<T>(Point<T>[] pts, ushort index, out T value, out PointConfig config)
     {
-        if (index >= pts.Length)
+        if (!Present(pts, index))
         {
             value = default!;
             config = default;
@@ -1143,7 +1279,8 @@ public sealed partial class Database
     /// the two cannot disagree about anything else. The caller holds the lock.
     /// </para>
     /// <para>
-    /// A freeze is itself the news, so with <paramref name="freeze"/> it raises
+    /// A freeze is itself the news, unless the database is configured with
+    /// <see cref="DatabaseConfig.FrozenEventsOnChange"/>, so with <paramref name="freeze"/> it raises
     /// an event whether or not the value changed. The master asked for a
     /// snapshot, and the event is how it learns when the snapshot was taken: a
     /// counter that has not moved since the last freeze is frozen again all the
@@ -1207,13 +1344,22 @@ public sealed partial class Database
     {
         lock (_gate)
         {
-            var n = Math.Min(_counter.Length, _frozen.Length);
-
-            // Counted in int so a stop of 0xFFFF cannot wrap the loop.
-            for (var i = (int)start; i <= stop && i < n; i++)
+            // The two bounds are separate: a counter with no frozen counter of
+            // the same index has nothing to freeze into, but FREEZE_CLEAR
+            // still clears it. Counted in int so a stop of 0xFFFF cannot wrap.
+            for (var i = (int)start; i <= stop && i < _counter.Length; i++)
             {
+                if (!Present(_counter, i))
+                {
+                    continue;
+                }
+
                 var c = _counter[i].Value;
-                SetFrozen(i, new FrozenCounter(c.Value, c.Flags, at), freeze: true);
+                if (Present(_frozen, i))
+                {
+                    SetFrozen(i, new FrozenCounter(c.Value, c.Flags, at), freeze: !_config.FrozenEventsOnChange);
+                }
+
                 if (clear)
                 {
                     SetCounter(i, new Counter(0, c.Flags, at));

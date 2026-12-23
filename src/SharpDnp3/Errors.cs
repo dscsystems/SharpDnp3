@@ -108,3 +108,16 @@ public class NoConnectionException : Dnp3Exception
     /// <summary>Creates the exception with a message.</summary>
     public NoConnectionException(string message = "dnp3: no connection") : base(message) { }
 }
+
+/// <summary>
+/// A write on a UDP channel that has no configured remote address and has not
+/// yet heard from anyone.
+/// </summary>
+public class NoPeerException : NoConnectionException
+{
+    /// <summary>Creates the exception.</summary>
+    public NoPeerException()
+        : base("channel: no UDP peer known yet")
+    {
+    }
+}

@@ -89,6 +89,55 @@ internal sealed class FileTransferState
     public void Fail(Exception e) => Error ??= e;
 
     /// <summary>
+    /// Reads the g70v4 answering an open, close or delete, and records why if
+    /// it is missing, answers another request or reports a failure.
+    /// </summary>
+    public bool TryCommandStatus(Fragment frag, string doing, out FileCommandStatus status)
+    {
+        status = default!;
+        var what = string.Format(CultureInfo.InvariantCulture, "master: {0} {1}", doing, Name);
+        foreach (var h in frag.Objects)
+        {
+            if (h.Group != 70 || h.Variation != 4)
+            {
+                continue;
+            }
+
+            try
+            {
+                status = FileObjects.ParseCommandStatus(FreeFormat.FirstObject(h).Span);
+            }
+            catch (MalformedException ex)
+            {
+                Fail(new MalformedException(what + ": " + ex.Message));
+                return false;
+            }
+
+            if (status.RequestId != RequestId)
+            {
+                Fail(new MalformedException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "{0}: the response answers request {1}, not {2}: dnp3: malformed data",
+                    what, status.RequestId, RequestId)));
+                return false;
+            }
+
+            if (!status.Status.OK())
+            {
+                Fail(new FileTransferException(
+                    status.Status,
+                    string.IsNullOrEmpty(status.Text) ? what : what + " (" + status.Text + ")"));
+                return false;
+            }
+
+            return true;
+        }
+
+        Fail(new MalformedException(what + ": the response carried no file status: dnp3: malformed data"));
+        return false;
+    }
+
+    /// <summary>
     /// Replaces whatever was recorded, for the one diagnosis that is better
     /// than anything read out of the response body.
     /// </summary>
@@ -148,6 +197,23 @@ public sealed partial class MasterSession
     /// <summary>
     /// Pulls the g70v6 an outstation reports a failed block with.
     /// </summary>
+    private static bool HasStatusObject(Fragment frag) =>
+        frag.Objects.Any(h => h.Group == 70 && h.Variation == 6);
+
+    /// <summary>
+    /// Returns the task that lets go of an open handle, or null. A write is
+    /// aborted: closing is what would commit the part that arrived.
+    /// </summary>
+    private static MasterTask? ReleaseTransfer(FileTransferState t)
+    {
+        if (t.Handle == 0 || t.Closed)
+        {
+            return null;
+        }
+
+        return t.Write ? FileAbortTask(t) : FileCloseTask(t);
+    }
+
     private static bool TryStatusObject(Fragment frag, out FileTransportStatus status)
     {
         status = default;
@@ -182,6 +248,8 @@ public sealed partial class MasterSession
             Name = "file-open",
             FuncCode = FuncCode.OpenFile,
             Priority = TaskPriority.Command,
+            Abandon = () => ReleaseTransfer(t),
+            Bookkeeping = true,
             Build = b =>
             {
                 var obj = new List<byte>(FileObjects.FileCommandSize + t.Name.Length);
@@ -200,25 +268,13 @@ public sealed partial class MasterSession
             },
             OnFragment = frag =>
             {
-                if (!TryFileObject(frag, 4, out var obj))
+                if (!frag.Objects.Any(h => h.Group == 70 && h.Variation == 4))
                 {
-                    return;
+                    return; // OnDone reports the missing handle
                 }
 
-                FileCommandStatus st;
-                try
+                if (!t.TryCommandStatus(frag, "opening", out var st))
                 {
-                    st = FileObjects.ParseCommandStatus(obj.Span);
-                }
-                catch (MalformedException ex)
-                {
-                    t.Fail(new Dnp3Exception("master: file open: " + ex.Message));
-                    return;
-                }
-
-                if (!st.Status.OK())
-                {
-                    t.Fail(Refused(st.Status, "master: opening " + t.Name, st.Text));
                     return;
                 }
 
@@ -250,6 +306,7 @@ public sealed partial class MasterSession
         Name = "file-read",
         FuncCode = FuncCode.Read,
         Priority = TaskPriority.Command,
+        Abandon = () => ReleaseTransfer(t),
         Build = b =>
         {
             var obj = new List<byte>(FileObjects.FileTransportSize);
@@ -275,6 +332,14 @@ public sealed partial class MasterSession
                 return;
             }
 
+            if (HasStatusObject(frag))
+            {
+                t.Fail(new MalformedException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "master: reading {0} block {1}: dnp3: malformed transport status", t.Name, t.Block)));
+                return;
+            }
+
             if (!TryFileObject(frag, 5, out var obj))
             {
                 t.Fail(new Dnp3Exception(string.Format(
@@ -295,6 +360,15 @@ public sealed partial class MasterSession
                     string.Format(
                         CultureInfo.InvariantCulture,
                         "master: reading {0}: {1}", t.Name, ex.Message)));
+                return;
+            }
+
+            if (block.Handle != t.Handle)
+            {
+                t.Fail(new MalformedException(string.Format(
+                    CultureInfo.InvariantCulture,
+                    "master: reading {0}: data for handle {1} arrived, not {2}: dnp3: malformed data",
+                    t.Name, block.Handle, t.Handle)));
                 return;
             }
 
@@ -340,6 +414,7 @@ public sealed partial class MasterSession
             Name = "file-write",
             FuncCode = FuncCode.Write,
             Priority = TaskPriority.Command,
+            Abandon = () => ReleaseTransfer(t),
             Build = b =>
             {
                 var obj = new List<byte>(FileObjects.FileTransportSize + data.Length);
@@ -362,6 +437,14 @@ public sealed partial class MasterSession
                     // response. Taking silence for success is the only reading
                     // that lets them work, and a real failure still surfaces at
                     // the close.
+                    if (HasStatusObject(frag))
+                    {
+                        t.Fail(new MalformedException(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "master: writing {0} block {1}: dnp3: malformed transport status",
+                            t.Name, t.Block)));
+                    }
+
                     return;
                 }
 
@@ -373,6 +456,16 @@ public sealed partial class MasterSession
                             CultureInfo.InvariantCulture,
                             "master: writing {0} block {1}", t.Name, t.Block),
                         st.Text));
+                    return;
+                }
+
+                if (st.Handle != t.Handle || st.Block != t.Block)
+                {
+                    t.Fail(new MalformedException(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "master: writing {0}: handle {1} block {2} was acknowledged, " +
+                        "not handle {3} block {4}: dnp3: malformed data",
+                        t.Name, st.Handle, st.Block, t.Handle, t.Block)));
                 }
             },
             OnDone = iin =>
@@ -394,6 +487,8 @@ public sealed partial class MasterSession
         Name = "file-close",
         FuncCode = FuncCode.CloseFile,
         Priority = TaskPriority.Command,
+        Abandon = () => ReleaseTransfer(t),
+        Bookkeeping = true,
         Build = b =>
         {
             var obj = new List<byte>(FileObjects.FileCommandStatusSize);
@@ -408,29 +503,14 @@ public sealed partial class MasterSession
         },
         OnFragment = frag =>
         {
-            if (!TryFileObject(frag, 4, out var obj))
+            // A close that fails on a write means the file did not land, however
+            // well the blocks went.
+            if (t.TryCommandStatus(frag, "closing", out var st) && st.Handle != t.Handle)
             {
-                return;
-            }
-
-            FileCommandStatus st;
-            try
-            {
-                st = FileObjects.ParseCommandStatus(obj.Span);
-            }
-            catch (MalformedException ex)
-            {
-                t.Fail(new Dnp3Exception(string.Format(
+                t.Fail(new MalformedException(string.Format(
                     CultureInfo.InvariantCulture,
-                    "master: closing {0}: {1}", t.Name, ex.Message)));
-                return;
-            }
-
-            if (!st.Status.OK())
-            {
-                // A close that fails on a write means the file did not land,
-                // however well the blocks went.
-                t.Fail(Refused(st.Status, "master: closing " + t.Name, st.Text));
+                    "master: closing {0}: handle {1} was closed, not {2}: dnp3: malformed data",
+                    t.Name, st.Handle, t.Handle)));
             }
         },
         OnDone = _ => t.Closed = true,
@@ -477,31 +557,7 @@ public sealed partial class MasterSession
             b.TryAddObject(FreeFormat.Build(70, 3, System.Runtime.InteropServices
                 .CollectionsMarshal.AsSpan(obj)));
         },
-        OnFragment = frag =>
-        {
-            if (!TryFileObject(frag, 4, out var obj))
-            {
-                return;
-            }
-
-            FileCommandStatus st;
-            try
-            {
-                st = FileObjects.ParseCommandStatus(obj.Span);
-            }
-            catch (MalformedException ex)
-            {
-                t.Fail(new Dnp3Exception(string.Format(
-                    CultureInfo.InvariantCulture,
-                    "master: deleting {0}: {1}", t.Name, ex.Message)));
-                return;
-            }
-
-            if (!st.Status.OK())
-            {
-                t.Fail(Refused(st.Status, "master: deleting " + t.Name, st.Text));
-            }
-        },
+        OnFragment = frag => t.TryCommandStatus(frag, "deleting", out _),
         OnDone = iin => t.CheckSupported(iin, "delete"),
     };
 
@@ -534,8 +590,11 @@ public sealed partial class MasterSession
                 try
                 {
                     var st = FileObjects.ParseCommandStatus(statusObj.Span);
-                    t.Fail(Refused(st.Status, "master: file info for " + t.Name, st.Text));
-                    return;
+                    if (st.RequestId == t.RequestId)
+                    {
+                        t.Fail(Refused(st.Status, "master: file info for " + t.Name, st.Text));
+                        return;
+                    }
                 }
                 catch (MalformedException)
                 {
@@ -553,7 +612,17 @@ public sealed partial class MasterSession
 
             try
             {
-                onInfo(FileObjects.ParseDescriptor(obj.Span).ToInfo());
+                var d = FileObjects.ParseDescriptor(obj.Span);
+                if (d.RequestId != t.RequestId)
+                {
+                    t.Fail(new MalformedException(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "master: file info for {0}: the response answers request {1}, not {2}: dnp3: malformed data",
+                        t.Name, d.RequestId, t.RequestId)));
+                    return;
+                }
+
+                onInfo(d.ToInfo());
             }
             catch (MalformedException ex)
             {
